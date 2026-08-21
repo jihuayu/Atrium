@@ -19,7 +19,7 @@ use crate::{
     ApiError, AppContext, Result,
     auth::{bearer_from_header, resolve_github_user},
     router::{AppRequest, AppResponse, AppRouter, parse_query_string},
-    services,
+    services::{self, analytics::AnalyticsSettings},
     types::GitHubUser,
 };
 
@@ -49,6 +49,7 @@ pub struct AppState {
     pub test_discovery_dns_txt: Option<String>,
     pub test_bypass_secret: Option<String>,
     pub cors_origin: Option<String>,
+    pub analytics: Arc<AnalyticsSettings>,
 }
 
 pub async fn build_app(
@@ -108,6 +109,7 @@ pub async fn build_app(
             .as_ref()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty()),
+        analytics: Arc::new(AnalyticsSettings::from_env()),
     };
 
     let cors = build_cors_layer(&state.cors_origin);
@@ -183,13 +185,21 @@ async fn dispatch_inner(state: AppState, req: HttpRequest<Body>) -> Result<Respo
         &state,
     )
     .await?;
-    let ctx = AppContext {
+    let ctx = context(&state, user.as_ref());
+
+    let app_response = state.router.handle(app_req, &ctx).await;
+    Ok(to_axum_response(app_response))
+}
+
+fn context<'a>(state: &'a AppState, user: Option<&'a GitHubUser>) -> AppContext<'a> {
+    AppContext {
         db: state.db.as_ref(),
         http: state.http.as_ref(),
         comment_cache: Some(state.cache.as_ref()),
         base_url: &state.base_url,
-        user: user.as_ref(),
+        user,
         jwt_secret: &state.jwt_secret,
+        analytics: state.analytics.as_ref(),
         google_client_id: state.google_client_id.as_deref(),
         apple_app_id: state.apple_app_id.as_deref(),
         github_client_id: state.github_client_id.as_deref(),
@@ -205,10 +215,7 @@ async fn dispatch_inner(state: AppState, req: HttpRequest<Body>) -> Result<Respo
         test_discovery_dns_txt: state.test_discovery_dns_txt.as_deref(),
         stateful_sessions: true,
         test_bypass_secret: state.test_bypass_secret.as_deref(),
-    };
-
-    let app_response = state.router.handle(app_req, &ctx).await;
-    Ok(to_axum_response(app_response))
+    }
 }
 
 async fn resolve_request_user(
@@ -222,29 +229,7 @@ async fn resolve_request_user(
         if let Some(user) =
             crate::auth::try_test_bypass(header, state.test_bypass_secret.as_deref())
         {
-            let ctx = AppContext {
-                db: state.db.as_ref(),
-                http: state.http.as_ref(),
-                comment_cache: Some(state.cache.as_ref()),
-                base_url: &state.base_url,
-                user: Some(&user),
-                jwt_secret: &state.jwt_secret,
-                google_client_id: state.google_client_id.as_deref(),
-                apple_app_id: state.apple_app_id.as_deref(),
-                github_client_id: state.github_client_id.as_deref(),
-                github_client_secret: state.github_client_secret.as_deref(),
-                account_base_url: state.account_base_url.as_deref(),
-                account_audience: state.account_audience.as_deref(),
-                account_internal_secret: state.account_internal_secret.as_deref(),
-                super_admin_account_ids: state.super_admin_account_ids.as_deref(),
-                discovery_private_jwk: state.discovery_private_jwk.as_deref(),
-                discovery_public_jwk: state.discovery_public_jwk.as_deref(),
-                discovery_key_id: state.discovery_key_id.as_deref(),
-                test_discovery_well_known: state.test_discovery_well_known.as_deref(),
-                test_discovery_dns_txt: state.test_discovery_dns_txt.as_deref(),
-                stateful_sessions: true,
-                test_bypass_secret: state.test_bypass_secret.as_deref(),
-            };
+            let ctx = context(state, Some(&user));
             services::native::upsert_auth_user(&ctx, &user).await?;
             return Ok(Some(user));
         }
@@ -255,29 +240,7 @@ async fn resolve_request_user(
     }
 
     if path.starts_with("/api/v1/") {
-        let ctx = AppContext {
-            db: state.db.as_ref(),
-            http: state.http.as_ref(),
-            comment_cache: Some(state.cache.as_ref()),
-            base_url: &state.base_url,
-            user: None,
-            jwt_secret: &state.jwt_secret,
-            google_client_id: state.google_client_id.as_deref(),
-            apple_app_id: state.apple_app_id.as_deref(),
-            github_client_id: state.github_client_id.as_deref(),
-            github_client_secret: state.github_client_secret.as_deref(),
-            account_base_url: state.account_base_url.as_deref(),
-            account_audience: state.account_audience.as_deref(),
-            account_internal_secret: state.account_internal_secret.as_deref(),
-            super_admin_account_ids: state.super_admin_account_ids.as_deref(),
-            discovery_private_jwk: state.discovery_private_jwk.as_deref(),
-            discovery_public_jwk: state.discovery_public_jwk.as_deref(),
-            discovery_key_id: state.discovery_key_id.as_deref(),
-            test_discovery_well_known: state.test_discovery_well_known.as_deref(),
-            test_discovery_dns_txt: state.test_discovery_dns_txt.as_deref(),
-            stateful_sessions: true,
-            test_bypass_secret: state.test_bypass_secret.as_deref(),
-        };
+        let ctx = context(state, None);
         return services::native::resolve_native_request_user(&ctx, auth_header, cookie_header)
             .await;
     }
@@ -376,6 +339,7 @@ mod tests {
             test_discovery_dns_txt: None,
             test_bypass_secret: None,
             cors_origin: None,
+            analytics: Arc::new(crate::services::analytics::AnalyticsSettings::default()),
         };
         (db_file, state)
     }
@@ -457,6 +421,7 @@ mod tests {
             base_url: "http://localhost",
             user: None,
             jwt_secret: &state.jwt_secret,
+            analytics: crate::services::analytics::AnalyticsSettings::shared_default(),
             google_client_id: None,
             apple_app_id: None,
             github_client_id: None,

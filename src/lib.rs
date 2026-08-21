@@ -32,6 +32,7 @@ pub use error::{ApiError, Result};
 use auth::HttpClient;
 use cache::CommentCacheStore;
 use db::Database;
+use services::analytics::AnalyticsSettings;
 use types::GitHubUser;
 
 pub struct AppContext<'a> {
@@ -41,6 +42,7 @@ pub struct AppContext<'a> {
     pub base_url: &'a str,
     pub user: Option<&'a GitHubUser>,
     pub jwt_secret: &'a [u8],
+    pub analytics: &'a AnalyticsSettings,
     pub google_client_id: Option<&'a str>,
     pub apple_app_id: Option<&'a str>,
     pub github_client_id: Option<&'a str>,

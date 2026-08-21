@@ -681,7 +681,7 @@ async fn resolve_current_page_for_write(
     Ok((website, page))
 }
 
-async fn resolve_website_by_referer(
+pub(super) async fn resolve_website_by_referer(
     ctx: &AppContext<'_>,
     referer: &str,
 ) -> Result<(WebsiteRow, String)> {
