@@ -319,4 +319,67 @@ mod tests {
         assert_eq!(settings.presence_window_seconds, 300);
         assert_eq!(settings.session_retention_days, 90);
     }
+
+    #[cfg(feature = "server")]
+    mod from_env {
+        use std::sync::{Mutex, OnceLock};
+
+        use super::AnalyticsSettings;
+
+        fn lock() -> std::sync::MutexGuard<'static, ()> {
+            static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+            LOCK.get_or_init(|| Mutex::new(()))
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        }
+
+        fn clear() {
+            for key in [
+                "ATRIUM_ANALYTICS_ENABLED",
+                "ATRIUM_ANALYTICS_SALT",
+                "ATRIUM_ANALYTICS_INGEST_TOKEN",
+                "ATRIUM_ANALYTICS_TRUST_CLIENT_ID",
+                "ATRIUM_ANALYTICS_PRESENCE_WINDOW",
+                "ATRIUM_ANALYTICS_PAGEVIEW_DEDUP",
+                "ATRIUM_ANALYTICS_SESSION_RETENTION_DAYS",
+                "ATRIUM_ANALYTICS_MARK_RETENTION_DAYS",
+                "ATRIUM_ANALYTICS_GC_INTERVAL",
+            ] {
+                unsafe { std::env::remove_var(key) };
+            }
+        }
+
+        #[test]
+        fn reads_overrides_and_clamps_out_of_range_numbers() {
+            let _guard = lock();
+            clear();
+            unsafe {
+                std::env::set_var("ATRIUM_ANALYTICS_ENABLED", "false");
+                std::env::set_var("ATRIUM_ANALYTICS_SALT", "custom-salt");
+                std::env::set_var("ATRIUM_ANALYTICS_INGEST_TOKEN", "tok");
+                std::env::set_var("ATRIUM_ANALYTICS_TRUST_CLIENT_ID", "0");
+                std::env::set_var("ATRIUM_ANALYTICS_PRESENCE_WINDOW", "5");
+                std::env::set_var("ATRIUM_ANALYTICS_PAGEVIEW_DEDUP", "99");
+                std::env::set_var("ATRIUM_ANALYTICS_SESSION_RETENTION_DAYS", "0");
+                std::env::set_var("ATRIUM_ANALYTICS_MARK_RETENTION_DAYS", "99999");
+                std::env::set_var("ATRIUM_ANALYTICS_GC_INTERVAL", "abc");
+            }
+
+            let settings = AnalyticsSettings::from_env();
+            assert!(!settings.enabled);
+            assert_eq!(settings.salt.as_deref(), Some("custom-salt"));
+            assert_eq!(settings.ingest_token.as_deref(), Some("tok"));
+            assert!(!settings.trust_client_id);
+            assert_eq!(settings.presence_window_seconds, 30);
+            assert_eq!(settings.pageview_dedup_seconds, 60);
+            assert_eq!(settings.session_retention_days, 1);
+            assert_eq!(settings.mark_retention_days, 7300);
+            assert_eq!(settings.gc_interval_seconds, 3600);
+
+            clear();
+            let defaults = AnalyticsSettings::from_env();
+            assert_eq!(defaults.enabled, AnalyticsSettings::default().enabled);
+            assert!(defaults.salt.is_none());
+        }
+    }
 }

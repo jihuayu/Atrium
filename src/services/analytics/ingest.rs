@@ -817,3 +817,365 @@ mod tests {
         assert_eq!(truncate("short", 100), "short");
     }
 }
+
+#[cfg(all(test, feature = "server"))]
+mod sqlite_tests {
+    use std::collections::HashMap;
+
+    use async_trait::async_trait;
+    use bytes::Bytes;
+
+    use super::*;
+    use crate::{
+        AppContext,
+        auth::{HttpClient, UpstreamResponse},
+        db::{Database, DbValue},
+        error::ApiError,
+        platform::server::sqlite::SqliteDatabase,
+        types::GitHubApiUser,
+    };
+
+    struct NoopHttp;
+
+    #[async_trait]
+    impl HttpClient for NoopHttp {
+        async fn get_github_user(&self, _token: &str) -> crate::Result<GitHubApiUser> {
+            Err(ApiError::internal("not used"))
+        }
+
+        async fn get_jwks(&self, _url: &str) -> crate::Result<UpstreamResponse> {
+            Err(ApiError::internal("not used"))
+        }
+
+        async fn post_utterances_token(
+            &self,
+            _body: &[u8],
+            _headers: &HashMap<String, String>,
+        ) -> crate::Result<UpstreamResponse> {
+            Ok(UpstreamResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::new(),
+            })
+        }
+    }
+
+    async fn make_db() -> (tempfile::TempPath, SqliteDatabase) {
+        let db_file = tempfile::NamedTempFile::new()
+            .expect("temp file")
+            .into_temp_path();
+        let db_url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
+        let db = SqliteDatabase::connect_and_migrate(&db_url)
+            .await
+            .expect("connect db");
+        (db_file, db)
+    }
+
+    async fn seed_website(db: &SqliteDatabase) -> i64 {
+        #[derive(serde::Deserialize)]
+        struct IdRow {
+            id: i64,
+        }
+        let website = db::query_opt::<IdRow>(
+            db,
+            "INSERT INTO websites (key, name, created_at, updated_at) \
+             VALUES ('blog', 'Blog', datetime('now'), datetime('now')) \
+             RETURNING id",
+            &[],
+        )
+        .await
+        .expect("insert website")
+        .expect("website id");
+        db.execute(
+            "INSERT INTO website_origins (website_id, origin, created_at) \
+             VALUES (?1, 'https://blog.example.com', datetime('now'))",
+            &[DbValue::Integer(website.id)],
+        )
+        .await
+        .expect("insert origin");
+        website.id
+    }
+
+    fn context<'a>(
+        db: &'a SqliteDatabase,
+        http: &'a NoopHttp,
+        secret: &'a [u8],
+        settings: &'a super::super::AnalyticsSettings,
+    ) -> AppContext<'a> {
+        AppContext {
+            db,
+            http,
+            comment_cache: None,
+            base_url: "http://localhost",
+            user: None,
+            jwt_secret: secret,
+            analytics: settings,
+            google_client_id: None,
+            apple_app_id: None,
+            github_client_id: None,
+            github_client_secret: None,
+            account_base_url: None,
+            account_audience: None,
+            account_internal_secret: None,
+            super_admin_account_ids: None,
+            discovery_private_jwk: None,
+            discovery_public_jwk: None,
+            discovery_key_id: None,
+            test_discovery_well_known: None,
+            test_discovery_dns_txt: None,
+            stateful_sessions: false,
+            test_bypass_secret: None,
+        }
+    }
+
+    async fn count(db: &SqliteDatabase, sql: &str, params: &[DbValue]) -> i64 {
+        #[derive(serde::Deserialize)]
+        struct CountRow {
+            total: i64,
+        }
+        db::query_opt::<CountRow>(db, sql, params)
+            .await
+            .expect("count")
+            .map(|row| row.total)
+            .unwrap_or(0)
+    }
+
+    #[tokio::test]
+    async fn maintenance_deletes_expired_sessions_and_day_marks_only() {
+        let (_file, db) = make_db().await;
+        let website_id = seed_website(&db).await;
+        let http = NoopHttp;
+        let secret = b"test-jwt-secret-at-least-32-bytes!!";
+        let settings = super::super::AnalyticsSettings {
+            session_retention_days: 30,
+            mark_retention_days: 90,
+            gc_interval_seconds: 60,
+            ..super::super::AnalyticsSettings::default()
+        };
+        let ctx = context(&db, &http, secret, &settings);
+
+        db.execute(
+            "INSERT INTO analytics_sessions \
+             (website_id, session_key, visitor_key, last_seen_at, started_at) \
+             VALUES (?1, 'old-session', 'old-visitor', datetime('now', '-40 days'), datetime('now', '-40 days'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed old session");
+        db.execute(
+            "INSERT INTO analytics_sessions \
+             (website_id, session_key, visitor_key, last_seen_at, started_at) \
+             VALUES (?1, 'fresh-session', 'fresh-visitor', datetime('now'), datetime('now'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed fresh session");
+        db.execute(
+            "INSERT INTO analytics_unique_marks \
+             (website_id, scope, scope_key, period, visitor_key, created_at) \
+             VALUES (?1, 'site', '', 'd:2020-01-01', 'old-visitor', datetime('now', '-400 days'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed old mark");
+        db.execute(
+            "INSERT INTO analytics_unique_marks \
+             (website_id, scope, scope_key, period, visitor_key, created_at) \
+             VALUES (?1, 'site', '', ?2, 'fresh-visitor', datetime('now'))",
+            &[
+                DbValue::Integer(website_id),
+                DbValue::Text(format!("d:{}", super::super::today())),
+            ],
+        )
+        .await
+        .expect("seed today mark");
+        db.execute(
+            "INSERT INTO analytics_unique_marks \
+             (website_id, scope, scope_key, period, visitor_key, created_at) \
+             VALUES (?1, 'site', '', 'all', 'lifetime-visitor', datetime('now', '-400 days'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed all-time mark");
+
+        maybe_run_maintenance(&ctx).await;
+
+        let sessions = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_sessions WHERE website_id = ?1",
+            &[DbValue::Integer(website_id)],
+        )
+        .await;
+        let old_sessions = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_sessions WHERE session_key = 'old-session'",
+            &[],
+        )
+        .await;
+        let fresh_sessions = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_sessions WHERE session_key = 'fresh-session'",
+            &[],
+        )
+        .await;
+        let old_marks = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_unique_marks WHERE period = 'd:2020-01-01'",
+            &[],
+        )
+        .await;
+        let today_marks = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_unique_marks WHERE period = ?1",
+            &[DbValue::Text(format!("d:{}", super::super::today()))],
+        )
+        .await;
+        let all_marks = count(
+            &db,
+            "SELECT COUNT(*) AS total FROM analytics_unique_marks WHERE period = 'all'",
+            &[],
+        )
+        .await;
+
+        assert_eq!(sessions, 1);
+        assert_eq!(old_sessions, 0);
+        assert_eq!(fresh_sessions, 1);
+        assert_eq!(old_marks, 0);
+        assert_eq!(today_marks, 1);
+        assert_eq!(all_marks, 1);
+    }
+
+    #[tokio::test]
+    async fn maintenance_is_skipped_when_disabled_or_when_the_lock_is_held() {
+        let (_file, db) = make_db().await;
+        let website_id = seed_website(&db).await;
+        let http = NoopHttp;
+        let secret = b"test-jwt-secret-at-least-32-bytes!!";
+
+        db.execute(
+            "INSERT INTO analytics_sessions \
+             (website_id, session_key, visitor_key, last_seen_at, started_at) \
+             VALUES (?1, 'old-session', 'old-visitor', datetime('now', '-40 days'), datetime('now', '-40 days'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed session");
+
+        let disabled = super::super::AnalyticsSettings {
+            session_retention_days: 30,
+            gc_interval_seconds: 0,
+            ..super::super::AnalyticsSettings::default()
+        };
+        maybe_run_maintenance(&context(&db, &http, secret, &disabled)).await;
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) AS total FROM analytics_sessions", &[]).await,
+            1,
+            "gc_interval_seconds = 0 must not delete anything"
+        );
+
+        let settings = super::super::AnalyticsSettings {
+            session_retention_days: 30,
+            gc_interval_seconds: 3600,
+            ..super::super::AnalyticsSettings::default()
+        };
+        maybe_run_maintenance(&context(&db, &http, secret, &settings)).await;
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) AS total FROM analytics_sessions", &[]).await,
+            0,
+            "first maintenance pass should claim the lock and delete"
+        );
+
+        db.execute(
+            "INSERT INTO analytics_sessions \
+             (website_id, session_key, visitor_key, last_seen_at, started_at) \
+             VALUES (?1, 'another-old', 'old-visitor', datetime('now', '-40 days'), datetime('now', '-40 days'))",
+            &[DbValue::Integer(website_id)],
+        )
+        .await
+        .expect("seed another expired session");
+        maybe_run_maintenance(&context(&db, &http, secret, &settings)).await;
+        assert_eq!(
+            count(&db, "SELECT COUNT(*) AS total FROM analytics_sessions", &[]).await,
+            1,
+            "a second pass inside the interval must not run again"
+        );
+    }
+
+    #[tokio::test]
+    async fn collect_trusts_forwarded_geo_only_with_the_ingest_token() {
+        let (_file, db) = make_db().await;
+        seed_website(&db).await;
+        let http = NoopHttp;
+        let secret = b"test-jwt-secret-at-least-32-bytes!!";
+        let settings = super::super::AnalyticsSettings {
+            ingest_token: Some("ingest-secret".to_string()),
+            gc_interval_seconds: 0,
+            ..super::super::AnalyticsSettings::default()
+        };
+        let ctx = context(&db, &http, secret, &settings);
+        let body = br#"{"e":"pageview","u":"https://blog.example.com/hello","vid":"visitor-geo-aaaa","sid":"session-geo-aaaa","tz":"Asia/Shanghai"}"#;
+
+        let mut untrusted = HashMap::new();
+        untrusted.insert(
+            "user-agent".to_string(),
+            "Mozilla/5.0 Chrome/128".to_string(),
+        );
+        untrusted.insert("x-atrium-geo-country".to_string(), "JP".to_string());
+        collect(&ctx, &untrusted, body)
+            .await
+            .expect("collect without token");
+
+        #[derive(serde::Deserialize)]
+        struct GeoRow {
+            country: String,
+            geo_source: String,
+        }
+        let untrusted_row = db::query_opt::<GeoRow>(
+            &db,
+            "SELECT country, geo_source FROM analytics_sessions WHERE session_key = 'session-geo-aaaa'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .expect("session");
+        assert_eq!(untrusted_row.country, "CN");
+        assert_eq!(untrusted_row.geo_source, "timezone");
+
+        let mut trusted = untrusted;
+        trusted.insert(
+            "x-atrium-ingest-token".to_string(),
+            "ingest-secret".to_string(),
+        );
+        let trusted_body = br#"{"e":"pageview","u":"https://blog.example.com/hello","vid":"visitor-geo-bbbb","sid":"session-geo-bbbb","tz":"Asia/Shanghai"}"#;
+        collect(&ctx, &trusted, trusted_body)
+            .await
+            .expect("collect with token");
+        let trusted_row = db::query_opt::<GeoRow>(
+            &db,
+            "SELECT country, geo_source FROM analytics_sessions WHERE session_key = 'session-geo-bbbb'",
+            &[],
+        )
+        .await
+        .expect("query")
+        .expect("session");
+        assert_eq!(trusted_row.country, "JP");
+        assert_eq!(trusted_row.geo_source, "forwarded");
+    }
+
+    #[tokio::test]
+    async fn collect_returns_not_found_when_analytics_is_disabled() {
+        let (_file, db) = make_db().await;
+        seed_website(&db).await;
+        let http = NoopHttp;
+        let secret = b"test-jwt-secret-at-least-32-bytes!!";
+        let settings = super::super::AnalyticsSettings {
+            enabled: false,
+            ..super::super::AnalyticsSettings::default()
+        };
+        let ctx = context(&db, &http, secret, &settings);
+        let err = collect(&ctx, &HashMap::new(), b"{}")
+            .await
+            .expect_err("disabled");
+        assert_eq!(err.status, 404);
+    }
+}
