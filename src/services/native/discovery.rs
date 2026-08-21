@@ -710,6 +710,7 @@ mod tests {
             base_url: "http://localhost",
             user: None,
             jwt_secret: b"test-jwt-secret-at-least-32-bytes!!",
+            analytics: crate::services::analytics::AnalyticsSettings::shared_default(),
             google_client_id: None,
             apple_app_id: None,
             github_client_id: None,

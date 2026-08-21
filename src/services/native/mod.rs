@@ -19,14 +19,14 @@ pub use discovery::discovery_public_key;
 pub use site::{
     PageRow, WebsiteRow, add_website_admin_by_input, create_website, get_page_response,
     get_website_response, list_pages, list_website_admins, list_websites, remove_website_admin,
-    update_website, upsert_page,
+    require_website_admin_or_super, update_website, upsert_page,
 };
 
 use discovery::discover_website_for_origin;
 use site::{
     claim_pending_website_admins, claim_pending_website_admins_for_website, find_page,
     find_website, get_page, get_website, insert_page_row, is_website_admin_or_super,
-    require_website_admin_or_super, save_pending_website_admins, website_origins,
+    save_pending_website_admins, website_origins,
 };
 
 use aes_gcm::{
@@ -240,7 +240,19 @@ async fn allocate_login_for_user(
     Err(ApiError::internal("unable to allocate login"))
 }
 
-fn normalize_page_url(raw: &str) -> Result<String> {
+/// Resolves the owning website for a page URL, reusing the same origin lookup
+/// and discovery fallback as the comment endpoints so callers never need to
+/// know the `website_key`.
+pub async fn resolve_website_for_url(
+    ctx: &AppContext<'_>,
+    url: &str,
+) -> Result<(WebsiteRow, String, String)> {
+    let (website, normalized_url) = comments::resolve_website_by_referer(ctx, url).await?;
+    let page_key = page_key_from_url(&normalized_url);
+    Ok((website, normalized_url, page_key))
+}
+
+pub(crate) fn normalize_page_url(raw: &str) -> Result<String> {
     let mut url = Url::parse(raw).map_err(|_| ApiError::validation("Page", "url", "invalid"))?;
     if url.scheme() != "http" && url.scheme() != "https" {
         return Err(ApiError::validation("Page", "url", "invalid"));
@@ -266,7 +278,7 @@ fn normalize_page_url(raw: &str) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn page_key_from_url(normalized_url: &str) -> String {
+pub(crate) fn page_key_from_url(normalized_url: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(normalized_url.as_bytes());
     let hex = hex::encode(hasher.finalize());

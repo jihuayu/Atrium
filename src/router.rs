@@ -95,6 +95,13 @@ enum Route {
     ApiAuthRefresh,
     ApiAuthSessionDelete,
     ApiAuthMe,
+    ApiAnalyticsCollect,
+    ApiAnalyticsCurrent,
+    ApiAnalyticsOverview,
+    ApiAnalyticsTimeseries,
+    ApiAnalyticsBreakdown,
+    ApiAnalyticsRealtime,
+    AnalyticsTracker,
     Root,
 }
 
@@ -201,10 +208,47 @@ impl AppRouter {
             .get
             .insert("/api/v1/websites/{websiteKey}/bans", Route::ApiListBans)
             .unwrap();
+        router.get.insert("/a.js", Route::AnalyticsTracker).unwrap();
+        router
+            .get
+            .insert("/api/v1/analytics/current", Route::ApiAnalyticsCurrent)
+            .unwrap();
+        router
+            .get
+            .insert(
+                "/api/v1/websites/{websiteKey}/analytics/overview",
+                Route::ApiAnalyticsOverview,
+            )
+            .unwrap();
+        router
+            .get
+            .insert(
+                "/api/v1/websites/{websiteKey}/analytics/timeseries",
+                Route::ApiAnalyticsTimeseries,
+            )
+            .unwrap();
+        router
+            .get
+            .insert(
+                "/api/v1/websites/{websiteKey}/analytics/breakdown",
+                Route::ApiAnalyticsBreakdown,
+            )
+            .unwrap();
+        router
+            .get
+            .insert(
+                "/api/v1/websites/{websiteKey}/analytics/realtime",
+                Route::ApiAnalyticsRealtime,
+            )
+            .unwrap();
 
         router
             .post
             .insert("/api/v1/auth/account", Route::ApiAuthAccount)
+            .unwrap();
+        router
+            .post
+            .insert("/api/v1/analytics/collect", Route::ApiAnalyticsCollect)
             .unwrap();
         router
             .post
@@ -407,6 +451,13 @@ impl AppRouter {
                 handlers::api::native::auth_session_delete(req, ctx).await
             }
             Route::ApiAuthMe => handlers::api::native::auth_me(req, ctx).await,
+            Route::ApiAnalyticsCollect => handlers::api::analytics::collect(req, ctx).await,
+            Route::ApiAnalyticsCurrent => handlers::api::analytics::current(req, ctx).await,
+            Route::ApiAnalyticsOverview => handlers::api::analytics::overview(req, ctx).await,
+            Route::ApiAnalyticsTimeseries => handlers::api::analytics::timeseries(req, ctx).await,
+            Route::ApiAnalyticsBreakdown => handlers::api::analytics::breakdown(req, ctx).await,
+            Route::ApiAnalyticsRealtime => handlers::api::analytics::realtime(req, ctx).await,
+            Route::AnalyticsTracker => handlers::api::analytics::tracker(req, ctx).await,
             Route::Root => handlers::root(req, ctx).await,
         }
     }
@@ -562,6 +613,7 @@ mod tests {
             base_url: "http://localhost",
             user: None,
             jwt_secret: &secret,
+            analytics: crate::services::analytics::AnalyticsSettings::shared_default(),
             google_client_id: None,
             apple_app_id: None,
             github_client_id: None,

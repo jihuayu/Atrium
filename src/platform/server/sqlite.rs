@@ -416,7 +416,7 @@ mod tests {
             .fetch_one(&verify_pool)
             .await
             .expect("count sqlx migrations");
-        assert_eq!(count, 9);
+        assert_eq!(count, 10);
         let v1: Option<i64> =
             query_scalar("SELECT 1 FROM _sqlx_migrations WHERE version = 1 LIMIT 1")
                 .fetch_optional(&verify_pool)

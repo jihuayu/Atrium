@@ -130,6 +130,15 @@ pub async fn root(_req: AppRequest, _ctx: &AppContext<'_>) -> AppResponse {
         "  POST   /api/v1/comments/current\n",
         "  GET    /api/v1/comments/current/replies\n",
         "\n",
+        "访问统计 (设计说明见 docs/analytics.md):\n",
+        "  GET    /a.js                        # 埋点脚本\n",
+        "  POST   /api/v1/analytics/collect    # 上报 pageview / heartbeat / leave\n",
+        "  GET    /api/v1/analytics/current    # 当前页 PV/UV + 站点 PV/UV + 在线人数\n",
+        "  GET    /api/v1/websites/{websiteKey}/analytics/overview\n",
+        "  GET    /api/v1/websites/{websiteKey}/analytics/timeseries\n",
+        "  GET    /api/v1/websites/{websiteKey}/analytics/breakdown\n",
+        "  GET    /api/v1/websites/{websiteKey}/analytics/realtime\n",
+        "\n",
         "Source: https://github.com/jihuayu/atrium\n",
     );
     AppResponse {

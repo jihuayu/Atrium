@@ -458,7 +458,7 @@ fn normalized_page_input(page_key: &str, input: &Value) -> Result<NormalizedPage
     })
 }
 
-pub(super) async fn require_website_admin_or_super(
+pub async fn require_website_admin_or_super(
     ctx: &AppContext<'_>,
     website_key: &str,
 ) -> Result<WebsiteRow> {
