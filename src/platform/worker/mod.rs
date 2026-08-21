@@ -114,20 +114,7 @@ async fn dispatch(
             crate::auth::try_test_bypass(header, state.test_bypass_secret.as_deref())
         {
             crate::auth::upsert_auth_user(&db, &user).await?;
-            let ctx = AppContext {
-                db: &db,
-                http: &http,
-                comment_cache: None,
-                base_url: &state.base_url,
-                user: Some(&user),
-                jwt_secret: &state.jwt_secret,
-                google_client_id: state.google_client_id.as_deref(),
-                apple_app_id: state.apple_app_id.as_deref(),
-                github_client_id: None,
-                github_client_secret: None,
-                stateful_sessions: false,
-                test_bypass_secret: state.test_bypass_secret.as_deref(),
-            };
+            let ctx = worker_context(&db, &http, state, Some(&user));
             return Ok(router.handle(app_req, &ctx).await);
         }
     }
@@ -146,22 +133,41 @@ async fn dispatch(
         }
     };
 
-    let ctx = AppContext {
-        db: &db,
-        http: &http,
+    let ctx = worker_context(&db, &http, state, user.as_ref());
+    Ok(router.handle(app_req, &ctx).await)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn worker_context<'a>(
+    db: &'a D1Db,
+    http: &'a WorkerHttpClient,
+    state: &'a WorkerState,
+    user: Option<&'a crate::types::GitHubUser>,
+) -> AppContext<'a> {
+    AppContext {
+        db,
+        http,
         comment_cache: None,
         base_url: &state.base_url,
-        user: user.as_ref(),
+        user,
         jwt_secret: &state.jwt_secret,
+        analytics: crate::services::analytics::AnalyticsSettings::shared_default(),
         google_client_id: state.google_client_id.as_deref(),
         apple_app_id: state.apple_app_id.as_deref(),
         github_client_id: None,
         github_client_secret: None,
+        account_base_url: None,
+        account_audience: None,
+        account_internal_secret: None,
+        super_admin_account_ids: None,
+        discovery_private_jwk: None,
+        discovery_public_jwk: None,
+        discovery_key_id: None,
+        test_discovery_well_known: None,
+        test_discovery_dns_txt: None,
         stateful_sessions: false,
         test_bypass_secret: state.test_bypass_secret.as_deref(),
-    };
-
-    Ok(router.handle(app_req, &ctx).await)
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
