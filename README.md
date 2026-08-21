@@ -11,6 +11,7 @@ Atrium 是一个 Rust + SQLite 的原生评论后端，当前 `master` 面向 Ra
 - Account Center cookie introspection 登录桥接
 - 站点管理员、超级管理员、封禁、评论删除/编辑权限
 - 评论 reaction、快速 Referer 页面识别、发现配置查询
+- 访问统计：PV / UV / 在线人数 / 地区 / 设备，只写聚合不落 IP（见 [docs/analytics.md](docs/analytics.md)）
 
 ## 本地运行
 
@@ -41,6 +42,16 @@ Railway 可以直接使用仓库里的 `Dockerfile` 构建服务。建议挂载�
 - `ATRIUM_SUPER_ADMIN_ACCOUNT_IDS`：逗号分隔的超级管理员账号标识、邮箱或登录名
 - `ATRIUM_DISCOVERY_PUBLIC_JWK`：发现协议返回的公开 JWK JSON
 - `ATRIUM_DISCOVERY_KEY_ID`：发现协议 key id
+
+访问统计相关（全部可选，默认开启且开箱可用）：
+
+- `ATRIUM_ANALYTICS_ENABLED`：设为 `false` 可整体关闭统计端点
+- `ATRIUM_ANALYTICS_SALT`：派生访客标识的 HMAC 盐，缺省复用 `ATRIUM_JWT_SECRET`
+- `ATRIUM_ANALYTICS_INGEST_TOKEN`：配置后才信任反向代理注入的 `x-atrium-geo-*` 地区头
+- `ATRIUM_ANALYTICS_TRUST_CLIENT_ID`：设为 `false` 时忽略浏览器上报的访客 ID，强制服务端派生
+- `ATRIUM_ANALYTICS_PRESENCE_WINDOW`：在线判定窗口秒数，默认 `300`
+- `ATRIUM_ANALYTICS_SESSION_RETENTION_DAYS`：会话行保留天数，默认 `90`
+- `ATRIUM_ANALYTICS_MARK_RETENTION_DAYS`：日去重标记保留天数，默认 `400`
 
 Railway 会提供 `PORT`，无需手动设置 `ATRIUM_LISTEN`。如果本地或其他平台需要固定监听地址，可设置：
 
@@ -82,6 +93,16 @@ ATRIUM_LISTEN=0.0.0.0:3000
 - `DELETE /api/v1/websites/{websiteKey}/comments/{commentId}/reactions/{content}`
 - `GET /api/v1/comments/current`
 - `POST /api/v1/comments/current`
+
+访问统计：
+
+- `GET /a.js`：埋点脚本，博客页面加一行 `<script defer src=".../a.js"></script>` 即可
+- `POST /api/v1/analytics/collect`：上报 `pageview` / `heartbeat` / `leave`
+- `GET /api/v1/analytics/current`：Referer 驱动，返回当前页 PV/UV、站点 PV/UV、在线人数
+- `GET /api/v1/websites/{websiteKey}/analytics/overview`
+- `GET /api/v1/websites/{websiteKey}/analytics/timeseries`
+- `GET /api/v1/websites/{websiteKey}/analytics/breakdown`
+- `GET /api/v1/websites/{websiteKey}/analytics/realtime`
 
 管理与发现：
 
