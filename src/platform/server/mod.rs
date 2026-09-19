@@ -5,19 +5,22 @@ pub mod sqlite;
 use std::sync::Arc;
 
 use axum::{
-    Router,
+    Json, Router,
     body::{Body, to_bytes},
     extract::State,
     http::{
         HeaderMap, HeaderName, HeaderValue, Method, Request as HttpRequest, StatusCode, header,
     },
-    response::Response,
+    response::{IntoResponse, Response},
+    routing::get,
 };
 use tower_http::cors::{Any, CorsLayer};
 
 use crate::{
     ApiError, AppContext, Result,
     auth::{bearer_from_header, resolve_github_user},
+    blog::{self, BlogConfig, BlogHandle, BlogService},
+    db::Database,
     router::{AppRequest, AppResponse, AppRouter, parse_query_string},
     services,
     types::GitHubUser,
@@ -30,6 +33,7 @@ pub struct AppState {
     pub db: Arc<SqliteDatabase>,
     pub http: Arc<ReqwestHttpClient>,
     pub cache: Arc<CommentCache>,
+    pub blog: BlogHandle,
     pub router: Arc<AppRouter>,
     pub base_url: String,
     pub token_cache_ttl: i64,
@@ -74,11 +78,20 @@ pub async fn build_app(
     let db = Arc::new(SqliteDatabase::connect_and_migrate(database_url).await?);
     let http = Arc::new(ReqwestHttpClient::new()?);
     let cache = Arc::new(CommentCache::new(cache_max_issues, cache_ttl_secs));
+    let blog = match BlogConfig::from_env().map_err(ApiError::internal)? {
+        Some(config) => Some(
+            BlogService::from_config(config)
+                .await
+                .map_err(|error| ApiError::internal(error.to_string()))?,
+        ),
+        None => None,
+    };
 
     let state = AppState {
         db,
         http,
         cache,
+        blog: blog.clone(),
         router: Arc::new(AppRouter::new()),
         base_url,
         token_cache_ttl,
@@ -111,12 +124,38 @@ pub async fn build_app(
     };
 
     let cors = build_cors_layer(&state.cors_origin);
+    if let Some(blog) = state.blog.as_ref() {
+        blog.start_worker();
+    }
     let app = Router::new()
+        .route("/health", get(health))
         .fallback(dispatch)
         .with_state(state)
+        .merge(blog::router(blog))
         .layer(cors);
 
     Ok(app)
+}
+
+async fn health(State(state): State<AppState>) -> Response {
+    let comments_db = state.db.query_opt_value("SELECT 1 AS ok", &[]).await;
+    if comments_db.is_err() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"ok": false, "service": "comments"})),
+        )
+            .into_response();
+    }
+    if let Some(blog) = state.blog.as_ref()
+        && blog.health_check().await.is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"ok": false, "service": "blog"})),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({"ok": true})).into_response()
 }
 
 fn build_cors_layer(cors_origin: &Option<String>) -> CorsLayer {
@@ -357,6 +396,7 @@ mod tests {
             db,
             http: Arc::new(http),
             cache: Arc::new(CommentCache::new(100, 60)),
+            blog: None,
             router: Arc::new(AppRouter::new()),
             base_url: "http://localhost".to_string(),
             token_cache_ttl: 3600,

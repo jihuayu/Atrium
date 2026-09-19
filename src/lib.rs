@@ -2,6 +2,8 @@
 compile_error!("Features `worker` and `server` are mutually exclusive. Enable only one.");
 
 pub mod auth;
+#[cfg(feature = "server")]
+pub mod blog;
 pub mod cache;
 pub mod cookies;
 pub mod db;

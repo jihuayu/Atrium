@@ -48,6 +48,61 @@ Railway 会提供 `PORT`，无需手动设置 `ATRIUM_LISTEN`。如果本地或�
 ATRIUM_LISTEN=0.0.0.0:3000
 ```
 
+## 可选博客内容后端
+
+默认只启动评论服务，既有评论接口和数据不会因为博客模块而改变。将
+`ATRIUM_BLOG_ENABLED=true` 后，Atrium 会在同一个进程中启用单博客的
+Notion 同步、SQLite 快照、Webhook inbox、同步任务和缓存失效 outbox。
+公开请求只读取已提交的快照，绝不会把 Notion token 或上游响应直接暴露出去。
+
+启用时需要：
+
+- `ATRIUM_BLOG_DATABASE_URL`：内容库路径，默认 `sqlite:///data/blog.db`。
+- `NOTION_INTEGRATION_TOKEN` 和 `NOTION_DATA_SOURCE_ID`：只读 Notion integration 与唯一数据源。
+- `BLOG_REVALIDATE_URL` 和 `BLOG_REVALIDATE_TOKEN`：固定 Somnium
+  `/api/cache/revalidate` 回调地址及专用 Bearer 密钥。
+- `BLOG_ADMIN_SYNC_TOKEN`：仅用于 `/api/v1/blog/admin/*` 的 scoped Bearer token。
+
+常用可选项：
+
+- `NOTION_API_VERSION`：默认 `2025-09-03`。
+- `NOTION_WEBHOOK_VERIFICATION_TOKEN`：正式 Webhook HMAC token；配置后优先于任何
+  数据库 enrollment token，且不会被 Webhook 覆盖。
+- `NOTION_API_BASE_URL`：默认 `https://api.notion.com/v1`。仅用于本地/集成测试时可改为
+  fake Notion 的 `/v1` 基址；`ATRIUM_NOTION_API_BASE_URL` 仍兼容为临时别名。
+- `BLOG_SORT_BY_DATE`：`true` 时按日期倒序；默认保留数据源顺序。
+- `BLOG_TIMEZONE`：默认 `Asia/Shanghai`，也接受固定 `+HH:MM` 偏移。
+- `BLOG_SYNC_INTERVAL_SECONDS`：巡检间隔，默认 300 秒。
+- `BLOG_DOCUMENT_REFRESH_SECONDS`：未编辑正文和 Notion 文件 URL 的最长复用期，默认 900 秒。
+- `BLOG_CALLBACK_TIMEOUT_SECONDS`：缓存回调超时，默认 10 秒。
+
+启用的公开接口位于 `/api/v1/blog`：`GET /posts`、`/posts/by-slug`、
+`/posts/{pageId}/document`、`/posts/{pageId}/og`、`/tags` 和 `/search`。成功读取统一返回
+`{data, meta}`，其中 `meta` 包含快照 revision；首次同步尚未成功时返回明确的 503。
+管理员可提交 `POST /api/v1/blog/admin/sync`（`{"mode":"full"}` 或
+`{"mode":"page","pageId":"..."}`）并以 `GET /api/v1/blog/admin/sync/{jobId}` 查询状态，两个接口都要求
+`Authorization: Bearer $BLOG_ADMIN_SYNC_TOKEN`。
+
+### 首次 Notion Webhook enrollment
+
+建议直接配置 `NOTION_WEBHOOK_VERIFICATION_TOKEN`。如果创建 Notion subscription 前还拿不到它，
+可由管理员完成一次受控 enrollment：
+
+1. 以 `BLOG_ADMIN_SYNC_TOKEN` 调用
+   `POST /api/v1/blog/admin/webhook-enrollment`，正文 `{"mode":"begin"}`。这会打开 15 分钟窗口。
+2. 在窗口内让 Notion 向 `/api/v1/blog/webhooks/notion` 发出首次 verification 请求。服务只将 token
+   记录为 pending，不会启用它，也不会记录到日志。
+3. 以管理员身份 `GET /api/v1/blog/admin/webhook-enrollment` 读取 pending token，并先在 Notion
+   控制台输入它、完成该 subscription 的验证。
+4. 仅在 Notion 控制台验证成功后，管理员调用相同端点并提交
+   `{"mode":"confirm","token":"<pending token>"}`。此时 token 才成为 active，窗口会关闭。
+
+enrollment 管理响应都带 `Cache-Control: no-store`。未认证的请求只能在打开窗口内存入一个 pending
+token，不能读取、覆盖 active token 或自动确认它。正式事件使用原始 body 的
+`X-Notion-Signature` HMAC-SHA256 校验，先落 durable inbox，再由后台任务同步。回调失败和 Notion
+429 都会按持久化任务重试；单页 callback 数据超过 200 条或含 Somnium 不接受的旧 slug 时会安全降级为
+`scope: "site"` 的空 changes 通知。
+
 ## 主要接口
 
 认证：
