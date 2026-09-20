@@ -327,7 +327,7 @@ pub async fn set_issue_labels(
     for label_id in label_ids {
         ctx.db
             .execute(
-                "INSERT OR IGNORE INTO issue_labels (issue_id, label_id) VALUES (?1, ?2)",
+                "INSERT INTO issue_labels (issue_id, label_id) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
                 &[DbValue::Integer(issue_id), DbValue::Integer(label_id)],
             )
             .await?;

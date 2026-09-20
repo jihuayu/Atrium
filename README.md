@@ -1,3 +1,5 @@
+> Native deployment update: [PostgreSQL migration and configuration](POSTGRES_DEPLOYMENT.md).
+
 # Atrium
 
 Atrium 是一个 Rust + SQLite 的原生评论后端，当前 `master` 面向 Railway 部署。对外接口以原 Cloudflare Worker 版本的 native website/page/comment API 为准，旧的 GitHub Issues / utterances 兼容接口不再作为 `master` 的公开契约。

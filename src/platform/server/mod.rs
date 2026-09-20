@@ -1,5 +1,6 @@
 pub mod cache;
 pub mod http;
+pub mod postgres;
 pub mod sqlite;
 
 use std::sync::Arc;
@@ -26,11 +27,11 @@ use crate::{
     types::GitHubUser,
 };
 
-use self::{cache::CommentCache, http::ReqwestHttpClient, sqlite::SqliteDatabase};
+use self::{cache::CommentCache, http::ReqwestHttpClient, postgres::PostgresDatabase};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub db: Arc<SqliteDatabase>,
+    pub db: Arc<PostgresDatabase>,
     pub http: Arc<ReqwestHttpClient>,
     pub cache: Arc<CommentCache>,
     pub blog: BlogHandle,
@@ -75,7 +76,7 @@ pub async fn build_app(
     discovery_key_id: Option<String>,
     cors_origin: Option<String>,
 ) -> Result<Router> {
-    let db = Arc::new(SqliteDatabase::connect_and_migrate(database_url).await?);
+    let db = Arc::new(PostgresDatabase::connect_and_migrate(database_url).await?);
     let http = Arc::new(ReqwestHttpClient::new()?);
     let cache = Arc::new(CommentCache::new(cache_max_issues, cache_ttl_secs));
     let blog = match BlogConfig::from_env().map_err(ApiError::internal)? {
@@ -368,7 +369,7 @@ mod tests {
     use axum::{body::Body, extract::State, http::Request as HttpRequest};
 
     use super::{
-        AppRouter, AppState, CommentCache, ReqwestHttpClient, SqliteDatabase, dispatch,
+        AppRouter, AppState, CommentCache, PostgresDatabase, ReqwestHttpClient, dispatch, postgres,
         resolve_request_user,
     };
     use crate::{
@@ -378,12 +379,12 @@ mod tests {
         types::GitHubUser,
     };
 
-    async fn make_db() -> (tempfile::TempPath, Arc<SqliteDatabase>) {
+    async fn make_db() -> (tempfile::TempPath, Arc<PostgresDatabase>) {
         let db_file = tempfile::NamedTempFile::new()
             .expect("temp file")
             .into_temp_path();
-        let db_url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
-        let db = SqliteDatabase::connect_and_migrate(&db_url)
+        let db_url = postgres::test_database_url().await;
+        let db = PostgresDatabase::connect_and_migrate(&db_url)
             .await
             .expect("db init");
         (db_file, Arc::new(db))

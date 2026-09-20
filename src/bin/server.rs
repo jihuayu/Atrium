@@ -1,7 +1,4 @@
-use std::{
-    env, fs, io,
-    path::{Path, PathBuf},
-};
+use std::{env, io};
 
 struct ServerConfig {
     base_url: String,
@@ -23,8 +20,6 @@ struct ServerConfig {
     discovery_public_jwk: Option<String>,
     discovery_key_id: Option<String>,
     cors_origin: Option<String>,
-    reset_sqlite_on_start: bool,
-    prune_legacy_sqlite_on_start: bool,
 }
 
 #[tokio::main]
@@ -33,13 +28,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn run(config: ServerConfig) -> Result<(), Box<dyn std::error::Error>> {
-    if config.reset_sqlite_on_start {
-        reset_sqlite_files(&config.database_url)?;
-    }
-    if config.prune_legacy_sqlite_on_start {
-        prune_legacy_sqlite_files(&config.database_url)?;
-    }
-
     let app = atrium::platform::server::build_app(
         &config.database_url,
         config.base_url,
@@ -77,11 +65,21 @@ fn load_config_from_env() -> Result<ServerConfig, io::Error> {
         return Err(io::Error::other("JWT secret must be at least 16 bytes"));
     }
 
+    for name in [
+        "ATRIUM_RESET_SQLITE_ON_START",
+        "ATRIUM_PRUNE_LEGACY_SQLITE_ON_START",
+    ] {
+        if env::var(name).is_ok_and(|value| parse_bool_flag(&value)) {
+            return Err(io::Error::other(
+                "SQLite reset/prune switches are unsupported on PostgreSQL",
+            ));
+        }
+    }
     Ok(ServerConfig {
         base_url: env_with_fallback("ATRIUM_BASE_URL", "XTALK_BASE_URL")
             .unwrap_or_else(|| "http://localhost:3000".to_string()),
         database_url: env_with_fallback("ATRIUM_DATABASE_URL", "XTALK_DATABASE_URL")
-            .unwrap_or_else(|| "sqlite:///data/atrium.db".to_string()),
+            .ok_or_else(|| io::Error::other("ATRIUM_DATABASE_URL is required (PostgreSQL)"))?,
         token_cache_ttl: env_with_fallback("ATRIUM_TOKEN_CACHE_TTL", "XTALK_TOKEN_CACHE_TTL")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(3600),
@@ -132,14 +130,6 @@ fn load_config_from_env() -> Result<ServerConfig, io::Error> {
             .filter(|v| !v.trim().is_empty()),
         cors_origin: env_with_fallback("ATRIUM_CORS_ORIGIN", "XTALK_CORS_ORIGIN")
             .filter(|v| !v.trim().is_empty()),
-        reset_sqlite_on_start: env::var("ATRIUM_RESET_SQLITE_ON_START")
-            .ok()
-            .map(|v| parse_bool_flag(&v))
-            .unwrap_or(false),
-        prune_legacy_sqlite_on_start: env::var("ATRIUM_PRUNE_LEGACY_SQLITE_ON_START")
-            .ok()
-            .map(|v| parse_bool_flag(&v))
-            .unwrap_or(false),
     })
 }
 
@@ -162,92 +152,6 @@ fn parse_bool_flag(value: &str) -> bool {
     )
 }
 
-fn prune_legacy_sqlite_files(database_url: &str) -> io::Result<()> {
-    let Some(active_path) = sqlite_path_from_url(database_url) else {
-        return Ok(());
-    };
-    let Some(parent) = active_path.parent() else {
-        return Ok(());
-    };
-    if !parent.exists() {
-        return Ok(());
-    }
-
-    for entry in fs::read_dir(parent)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !entry.file_type()?.is_file() || is_active_sqlite_path(&path, &active_path) {
-            continue;
-        }
-        if !looks_like_sqlite_file(&path) {
-            continue;
-        }
-
-        fs::remove_file(&path)?;
-        eprintln!("pruned legacy sqlite file: {}", path.display());
-    }
-
-    Ok(())
-}
-
-fn reset_sqlite_files(database_url: &str) -> io::Result<()> {
-    let Some(active_path) = sqlite_path_from_url(database_url) else {
-        return Ok(());
-    };
-
-    for path in [
-        active_path.clone(),
-        sqlite_sidecar_path(&active_path, "-wal"),
-        sqlite_sidecar_path(&active_path, "-shm"),
-    ] {
-        match fs::remove_file(&path) {
-            Ok(()) => eprintln!("reset sqlite file: {}", path.display()),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-
-    Ok(())
-}
-
-fn sqlite_path_from_url(database_url: &str) -> Option<PathBuf> {
-    let raw_path = database_url
-        .strip_prefix("sqlite://")?
-        .split('?')
-        .next()
-        .unwrap_or_default();
-    if raw_path.is_empty() || raw_path == ":memory:" {
-        return None;
-    }
-    Some(PathBuf::from(raw_path))
-}
-
-fn is_active_sqlite_path(path: &Path, active_path: &Path) -> bool {
-    path == active_path
-        || path == sqlite_sidecar_path(active_path, "-wal")
-        || path == sqlite_sidecar_path(active_path, "-shm")
-}
-
-fn sqlite_sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    PathBuf::from(format!("{}{}", path.display(), suffix))
-}
-
-fn looks_like_sqlite_file(path: &Path) -> bool {
-    let Some(file_name) = path.file_name().and_then(|v| v.to_str()) else {
-        return false;
-    };
-
-    file_name.ends_with(".db")
-        || file_name.ends_with(".sqlite")
-        || file_name.ends_with(".sqlite3")
-        || file_name.ends_with(".db-wal")
-        || file_name.ends_with(".db-shm")
-        || file_name.ends_with(".sqlite-wal")
-        || file_name.ends_with(".sqlite-shm")
-        || file_name.ends_with(".sqlite3-wal")
-        || file_name.ends_with(".sqlite3-shm")
-}
-
 #[cfg(test)]
 mod tests {
     use std::{
@@ -255,10 +159,7 @@ mod tests {
         time::Duration,
     };
 
-    use super::{
-        ServerConfig, load_config_from_env, parse_bool_flag, parse_secret_bytes,
-        prune_legacy_sqlite_files, reset_sqlite_files, run,
-    };
+    use super::{ServerConfig, load_config_from_env, parse_bool_flag, parse_secret_bytes, run};
 
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -343,7 +244,7 @@ mod tests {
         let db_file = tempfile::NamedTempFile::new()
             .expect("temp file")
             .into_temp_path();
-        let db_url = format!("sqlite://{}", db_file.to_string_lossy().replace('\\', "/"));
+        let db_url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL is required");
         (db_file, db_url)
     }
 
@@ -356,53 +257,6 @@ mod tests {
         assert!(!parse_bool_flag("0"));
         assert!(!parse_bool_flag("false"));
         assert!(!parse_bool_flag(""));
-    }
-
-    #[test]
-    fn prune_legacy_sqlite_files_keeps_active_db_and_other_files() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let active = dir.path().join("atrium-fresh.db");
-        let active_wal = dir.path().join("atrium-fresh.db-wal");
-        let legacy = dir.path().join("atrium.db");
-        let legacy_shm = dir.path().join("atrium.db-shm");
-        let other = dir.path().join("keep.txt");
-
-        std::fs::write(&active, "active").expect("write active");
-        std::fs::write(&active_wal, "active wal").expect("write active wal");
-        std::fs::write(&legacy, "legacy").expect("write legacy");
-        std::fs::write(&legacy_shm, "legacy shm").expect("write legacy shm");
-        std::fs::write(&other, "other").expect("write other");
-
-        let db_url = format!("sqlite://{}", active.to_string_lossy().replace('\\', "/"));
-        prune_legacy_sqlite_files(&db_url).expect("prune");
-
-        assert!(active.exists());
-        assert!(active_wal.exists());
-        assert!(other.exists());
-        assert!(!legacy.exists());
-        assert!(!legacy_shm.exists());
-    }
-
-    #[test]
-    fn reset_sqlite_files_removes_active_db_and_sidecars_only() {
-        let dir = tempfile::tempdir().expect("temp dir");
-        let active = dir.path().join("atrium.db");
-        let active_wal = dir.path().join("atrium.db-wal");
-        let active_shm = dir.path().join("atrium.db-shm");
-        let other = dir.path().join("other.db");
-
-        std::fs::write(&active, "active").expect("write active");
-        std::fs::write(&active_wal, "active wal").expect("write active wal");
-        std::fs::write(&active_shm, "active shm").expect("write active shm");
-        std::fs::write(&other, "other").expect("write other");
-
-        let db_url = format!("sqlite://{}", active.to_string_lossy().replace('\\', "/"));
-        reset_sqlite_files(&db_url).expect("reset");
-
-        assert!(!active.exists());
-        assert!(!active_wal.exists());
-        assert!(!active_shm.exists());
-        assert!(other.exists());
     }
 
     #[test]
@@ -432,9 +286,10 @@ mod tests {
         clear_server_envs();
         set_env_var("ATRIUM_JWT_SECRET", "YXRyaXVtLWRlZmF1bHQtand0LXNlY3JldA");
 
+        set_env_var("ATRIUM_DATABASE_URL", "postgresql://localhost/atrium");
         let cfg = load_config_from_env().expect("load config");
         assert_eq!(cfg.base_url, "http://localhost:3000");
-        assert_eq!(cfg.database_url, "sqlite:///data/atrium.db");
+        assert_eq!(cfg.database_url, "postgresql://localhost/atrium");
         assert_eq!(cfg.token_cache_ttl, 3600);
         assert_eq!(cfg.cache_max_issues, 256);
         assert_eq!(cfg.cache_ttl, 60);
@@ -449,8 +304,6 @@ mod tests {
         assert_eq!(cfg.account_internal_secret, None);
         assert_eq!(cfg.super_admin_account_ids, None);
         assert_eq!(cfg.cors_origin, None);
-        assert!(!cfg.reset_sqlite_on_start);
-        assert!(!cfg.prune_legacy_sqlite_on_start);
     }
 
     #[test]
@@ -459,7 +312,7 @@ mod tests {
         clear_server_envs();
 
         set_env_var("XTALK_BASE_URL", "https://legacy.example");
-        set_env_var("XTALK_DATABASE_URL", "sqlite://legacy.db");
+        set_env_var("XTALK_DATABASE_URL", "postgresql://localhost/legacy");
         set_env_var("XTALK_TOKEN_CACHE_TTL", "10");
         set_env_var("XTALK_CACHE_MAX_ISSUES", "11");
         set_env_var("XTALK_CACHE_TTL", "12");
@@ -470,7 +323,7 @@ mod tests {
 
         let fallback_cfg = load_config_from_env().expect("load legacy");
         assert_eq!(fallback_cfg.base_url, "https://legacy.example");
-        assert_eq!(fallback_cfg.database_url, "sqlite://legacy.db");
+        assert_eq!(fallback_cfg.database_url, "postgresql://localhost/legacy");
         assert_eq!(fallback_cfg.token_cache_ttl, 10);
         assert_eq!(fallback_cfg.cache_max_issues, 11);
         assert_eq!(fallback_cfg.cache_ttl, 12);
@@ -520,8 +373,6 @@ mod tests {
             discovery_public_jwk: None,
             discovery_key_id: None,
             cors_origin: None,
-            reset_sqlite_on_start: false,
-            prune_legacy_sqlite_on_start: false,
         };
 
         let err = run(cfg).await.err().expect("invalid listen must fail");
@@ -551,8 +402,6 @@ mod tests {
             discovery_public_jwk: None,
             discovery_key_id: None,
             cors_origin: None,
-            reset_sqlite_on_start: false,
-            prune_legacy_sqlite_on_start: false,
         };
 
         let timed = tokio::time::timeout(Duration::from_millis(120), run(cfg)).await;

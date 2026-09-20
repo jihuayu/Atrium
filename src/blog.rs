@@ -1,13 +1,12 @@
 //! Durable, single-blog Notion content backend.
 //!
-//! This module intentionally owns a database separate from Atrium's comments
-//! database.  Public readers only see an already committed snapshot; Notion is
+//! Blog tables share Atrium's PostgreSQL schema, using a blog_ prefix.
+//! Public readers only see an already committed snapshot; Notion is
 //! never queried from a public request handler.
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     env,
-    path::Path as FsPath,
     str::FromStr,
     sync::{
         Arc,
@@ -32,8 +31,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::{
-    Row, Sqlite, SqlitePool, Transaction,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    PgPool, Postgres, Row, Transaction,
+    postgres::{PgConnectOptions, PgPoolOptions},
 };
 
 const SCHEMA_VERSION: i64 = 1;
@@ -82,8 +81,7 @@ impl BlogConfig {
             return Ok(None);
         }
 
-        let database_url = env_nonempty("ATRIUM_BLOG_DATABASE_URL")
-            .unwrap_or_else(|| "sqlite:///data/blog.db".to_string());
+        let database_url = required_env("ATRIUM_DATABASE_URL")?;
         let notion_integration_token = required_env("NOTION_INTEGRATION_TOKEN")?;
         let notion_data_source_id = required_env("NOTION_DATA_SOURCE_ID")?;
         let revalidate_url = required_env("BLOG_REVALIDATE_URL")?;
@@ -156,7 +154,7 @@ fn ensure_http_url(name: &str, value: &str) -> std::result::Result<(), String> {
 
 #[derive(Clone)]
 pub struct BlogService {
-    pool: SqlitePool,
+    pool: PgPool,
     client: Client,
     config: BlogConfig,
     worker_lock: Arc<tokio::sync::Mutex<()>>,
@@ -192,12 +190,12 @@ pub fn router(service: BlogHandle) -> Router {
 
 impl BlogService {
     pub async fn from_config(config: BlogConfig) -> BlogResult<Arc<Self>> {
-        ensure_sqlite_parent_dir(&config.database_url)?;
-        let options = SqliteConnectOptions::from_str(&config.database_url)
-            .map_err(|_| BlogError::internal("invalid blog database URL"))?
-            .create_if_missing(true)
-            .journal_mode(SqliteJournalMode::Wal);
-        let pool = SqlitePool::connect_with(options)
+        let options = PgConnectOptions::from_str(&config.database_url)
+            .map_err(|_| BlogError::internal("invalid blog database URL"))?;
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .acquire_timeout(Duration::from_secs(10))
+            .connect_with(options)
             .await
             .map_err(|_| BlogError::internal("blog database connection failed"))?;
         initialize_schema(&pool).await?;
@@ -273,7 +271,7 @@ impl BlogService {
         let stale_before = now_millis().saturating_sub(60_000);
         let now = now_millis();
         sqlx::query(
-            "UPDATE blog_sync_jobs SET status = 'retry', next_attempt_at = ?1, updated_at = ?1, last_error = COALESCE(last_error, 'worker recovery') WHERE status = 'running' AND updated_at < ?2",
+            "UPDATE blog_sync_jobs SET status = 'retry', next_attempt_at = $1, updated_at = $1, last_error = COALESCE(last_error, 'worker recovery') WHERE status = 'running' AND updated_at < $2",
         )
         .bind(now)
         .bind(stale_before)
@@ -281,7 +279,7 @@ impl BlogService {
         .await
         .map_err(|_| BlogError::internal("recover stale blog sync job failed"))?;
         sqlx::query(
-            "UPDATE blog_outbox SET status = 'retry', next_attempt_at = ?1, updated_at = ?1, last_error = COALESCE(last_error, 'worker recovery') WHERE status = 'sending' AND updated_at < ?2",
+            "UPDATE blog_outbox SET status = 'retry', next_attempt_at = $1, updated_at = $1, last_error = COALESCE(last_error, 'worker recovery') WHERE status = 'sending' AND updated_at < $2",
         )
         .bind(now)
         .bind(stale_before)
@@ -363,7 +361,7 @@ impl BlogService {
                 ));
             };
             let queued: Option<String> = sqlx::query_scalar(
-                "SELECT id FROM blog_sync_jobs WHERE kind = 'page' AND page_id = ?1 AND status IN ('queued', 'retry') ORDER BY created_at ASC LIMIT 1",
+                "SELECT id FROM blog_sync_jobs WHERE kind = 'page' AND page_id = $1 AND status IN ('queued', 'retry') ORDER BY created_at ASC LIMIT 1",
             )
             .bind(page_id)
             .fetch_optional(&self.pool)
@@ -376,7 +374,7 @@ impl BlogService {
         let id = new_id("job");
         let now = now_millis();
         sqlx::query(
-            "INSERT INTO blog_sync_jobs (id, kind, page_id, inbox_id, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?5, ?5)",
+            "INSERT INTO blog_sync_jobs (id, kind, page_id, inbox_id, status, attempts, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, 'queued', 0, $5, $5, $5)",
         )
         .bind(&id)
         .bind(kind)
@@ -392,7 +390,7 @@ impl BlogService {
     async fn process_one_job(&self) -> BlogResult<bool> {
         let now = now_millis();
         let row = sqlx::query(
-            "SELECT id, kind, page_id, inbox_id, attempts FROM blog_sync_jobs WHERE status IN ('queued', 'retry') AND next_attempt_at <= ?1 ORDER BY created_at ASC LIMIT 1",
+            "SELECT id, kind, page_id, inbox_id, attempts FROM blog_sync_jobs WHERE status IN ('queued', 'retry') AND next_attempt_at <= $1 ORDER BY created_at ASC LIMIT 1",
         )
         .bind(now)
         .fetch_optional(&self.pool)
@@ -415,7 +413,7 @@ impl BlogService {
             .map_err(|_| BlogError::internal("decode blog job failed"))?;
 
         let claimed = sqlx::query(
-            "UPDATE blog_sync_jobs SET status = 'running', attempts = attempts + 1, updated_at = ?2 WHERE id = ?1 AND status IN ('queued', 'retry')",
+            "UPDATE blog_sync_jobs SET status = 'running', attempts = attempts + 1, updated_at = $2 WHERE id = $1 AND status IN ('queued', 'retry')",
         )
         .bind(&id)
         .bind(now)
@@ -450,7 +448,7 @@ impl BlogService {
                     .begin()
                     .await
                     .map_err(|_| BlogError::internal("complete blog job failed"))?;
-                sqlx::query("UPDATE blog_sync_jobs SET status = 'succeeded', completed_at = ?2, updated_at = ?2, last_error = NULL WHERE id = ?1")
+                sqlx::query("UPDATE blog_sync_jobs SET status = 'succeeded', completed_at = $2, updated_at = $2, last_error = NULL WHERE id = $1")
                     .bind(&id)
                     .bind(now_millis())
                     .execute(&mut *tx)
@@ -460,7 +458,7 @@ impl BlogService {
                 // records.  Mark every record linked to this job, not only
                 // the first one stored in blog_sync_jobs.inbox_id.
                 sqlx::query(
-                    "UPDATE blog_webhook_inbox SET status = 'processed', processed_at = ?2 WHERE job_id = ?1 AND status = 'queued'",
+                    "UPDATE blog_webhook_inbox SET status = 'processed', processed_at = $2 WHERE job_id = $1 AND status = 'queued'",
                 )
                 .bind(&id)
                 .bind(now_millis())
@@ -476,7 +474,7 @@ impl BlogService {
                     .retry_after_ms
                     .unwrap_or_else(|| retry_delay_ms(attempts + 1));
                 let retry_at = now_millis().saturating_add(delay);
-                sqlx::query("UPDATE blog_sync_jobs SET status = 'retry', next_attempt_at = ?2, updated_at = ?3, last_error = ?4 WHERE id = ?1")
+                sqlx::query("UPDATE blog_sync_jobs SET status = 'retry', next_attempt_at = $2, updated_at = $3, last_error = $4 WHERE id = $1")
                     .bind(&id)
                     .bind(retry_at)
                     .bind(now_millis())
@@ -952,14 +950,14 @@ impl BlogService {
         }
 
         for page_id in &removals {
-            sqlx::query("DELETE FROM blog_posts WHERE page_id = ?1")
+            sqlx::query("DELETE FROM blog_posts WHERE page_id = $1")
                 .bind(page_id)
                 .execute(&mut *tx)
                 .await
                 .map_err(|_| BlogError::internal("remove confirmed stale blog snapshot failed"))?;
         }
         for page_id in &hide_ids {
-            sqlx::query("UPDATE blog_posts SET published = 0, updated_at = ?2 WHERE page_id = ?1")
+            sqlx::query("UPDATE blog_posts SET published = 0, updated_at = $2 WHERE page_id = $1")
                 .bind(page_id)
                 .bind(now)
                 .execute(&mut *tx)
@@ -971,7 +969,7 @@ impl BlogService {
             let revision = meta.revision + 1;
             // Keep synced_at and next_poll_at intact: the full body snapshot
             // is still incomplete and the durable job will retry it.
-            sqlx::query("UPDATE blog_meta SET revision = ?1 WHERE singleton = 1")
+            sqlx::query("UPDATE blog_meta SET revision = $1 WHERE singleton = 1")
                 .bind(revision)
                 .execute(&mut *tx)
                 .await
@@ -1092,7 +1090,7 @@ INSERT INTO blog_posts (
     page_id, title, slug, summary, tags_json, type_json, status_json, formats_json,
     full_width, date_millis, published, source_order, document_json, document_fetched_at,
     last_edited_time, cover_url, cover_type, properties_json, updated_at
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
 ON CONFLICT(page_id) DO UPDATE SET
     title = excluded.title,
     slug = excluded.slug,
@@ -1147,7 +1145,7 @@ ON CONFLICT(page_id) DO UPDATE SET
                 .any(|candidate| candidate == page_id)
                 || (remove_missing && !new_by_id.contains_key(page_id));
             if removed {
-                sqlx::query("DELETE FROM blog_posts WHERE page_id = ?1")
+                sqlx::query("DELETE FROM blog_posts WHERE page_id = $1")
                     .bind(page_id)
                     .execute(&mut *tx)
                     .await
@@ -1155,7 +1153,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             }
         }
         sqlx::query(
-            "UPDATE blog_meta SET revision = ?1, synced_at = ?2, ready = 1, next_poll_at = ?3 WHERE singleton = 1",
+            "UPDATE blog_meta SET revision = $1, synced_at = $2, ready = 1, next_poll_at = $3 WHERE singleton = 1",
         )
         .bind(revision)
         .bind(&synced_at)
@@ -1176,7 +1174,7 @@ ON CONFLICT(page_id) DO UPDATE SET
     async fn deliver_one_outbox(&self) -> BlogResult<bool> {
         let now = now_millis();
         let row = sqlx::query(
-            "SELECT id, revision, scope, changes_json, attempts FROM blog_outbox WHERE status IN ('pending', 'retry') AND next_attempt_at <= ?1 ORDER BY created_at ASC LIMIT 1",
+            "SELECT id, revision, scope, changes_json, attempts FROM blog_outbox WHERE status IN ('pending', 'retry') AND next_attempt_at <= $1 ORDER BY created_at ASC LIMIT 1",
         )
         .bind(now)
         .fetch_optional(&self.pool)
@@ -1201,7 +1199,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             .try_get("attempts")
             .map_err(|_| BlogError::internal("decode outbox record failed"))?;
         let claimed = sqlx::query(
-            "UPDATE blog_outbox SET status = 'sending', attempts = attempts + 1, updated_at = ?2 WHERE id = ?1 AND status IN ('pending', 'retry')",
+            "UPDATE blog_outbox SET status = 'sending', attempts = attempts + 1, updated_at = $2 WHERE id = $1 AND status IN ('pending', 'retry')",
         )
         .bind(&id)
         .bind(now)
@@ -1219,7 +1217,7 @@ ON CONFLICT(page_id) DO UPDATE SET
         let delivery = self.send_callback(&id, &revision, &scope, &changes).await;
         match delivery {
             Ok(()) => {
-                sqlx::query("UPDATE blog_outbox SET status = 'sent', sent_at = ?2, updated_at = ?2, last_error = NULL WHERE id = ?1")
+                sqlx::query("UPDATE blog_outbox SET status = 'sent', sent_at = $2, updated_at = $2, last_error = NULL WHERE id = $1")
                     .bind(&id)
                     .bind(now_millis())
                     .execute(&self.pool)
@@ -1232,7 +1230,7 @@ ON CONFLICT(page_id) DO UPDATE SET
                         .retry_after_ms
                         .unwrap_or_else(|| retry_delay_ms(attempts + 1)),
                 );
-                sqlx::query("UPDATE blog_outbox SET status = 'retry', next_attempt_at = ?2, updated_at = ?3, last_error = ?4 WHERE id = ?1")
+                sqlx::query("UPDATE blog_outbox SET status = 'retry', next_attempt_at = $2, updated_at = $3, last_error = $4 WHERE id = $1")
                     .bind(&id)
                     .bind(retry_at)
                     .bind(now_millis())
@@ -1405,7 +1403,7 @@ ON CONFLICT(page_id) DO UPDATE SET
 
     async fn job_status(&self, id: &str) -> BlogResult<Value> {
         let row = sqlx::query(
-            "SELECT id, kind, page_id, status, attempts, next_attempt_at, last_error, created_at, updated_at, completed_at FROM blog_sync_jobs WHERE id = ?1",
+            "SELECT id, kind, page_id, status, attempts, next_attempt_at, last_error, created_at, updated_at, completed_at FROM blog_sync_jobs WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -1496,7 +1494,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             .await
             .map_err(|_| BlogError::internal("persist webhook failed"))?;
         let inserted = sqlx::query(
-            "INSERT INTO blog_webhook_inbox (id, subscription_id, event_id, payload_json, status, received_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(subscription_id, event_id) DO NOTHING",
+            "INSERT INTO blog_webhook_inbox (id, subscription_id, event_id, payload_json, status, received_at) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT(subscription_id, event_id) DO NOTHING",
         )
         .bind(&inbox_id)
         .bind(&subscription_id)
@@ -1521,7 +1519,7 @@ ON CONFLICT(page_id) DO UPDATE SET
         let job_id = if should_queue {
             let queued: Option<String> = if let Some(page_id) = page_target.as_deref() {
                 sqlx::query_scalar(
-                    "SELECT id FROM blog_sync_jobs WHERE kind = 'page' AND page_id = ?1 AND status IN ('queued', 'retry') ORDER BY created_at ASC LIMIT 1",
+                    "SELECT id FROM blog_sync_jobs WHERE kind = 'page' AND page_id = $1 AND status IN ('queued', 'retry') ORDER BY created_at ASC LIMIT 1",
                 )
                 .bind(page_id)
                 .fetch_optional(&mut *tx)
@@ -1540,7 +1538,7 @@ ON CONFLICT(page_id) DO UPDATE SET
                 None => {
                     let id = new_id("job");
                     sqlx::query(
-                        "INSERT INTO blog_sync_jobs (id, kind, page_id, inbox_id, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'queued', 0, ?5, ?5, ?5)",
+                        "INSERT INTO blog_sync_jobs (id, kind, page_id, inbox_id, status, attempts, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, 'queued', 0, $5, $5, $5)",
                     )
                     .bind(&id)
                     .bind(job_kind)
@@ -1553,7 +1551,7 @@ ON CONFLICT(page_id) DO UPDATE SET
                     id
                 }
             };
-            sqlx::query("UPDATE blog_webhook_inbox SET job_id = ?2 WHERE id = ?1")
+            sqlx::query("UPDATE blog_webhook_inbox SET job_id = $2 WHERE id = $1")
                 .bind(&inbox_id)
                 .bind(&job_id)
                 .execute(&mut *tx)
@@ -1642,7 +1640,7 @@ ON CONFLICT(page_id) DO UPDATE SET
         }
         if state == "open" {
             let updated = sqlx::query(
-                "UPDATE blog_webhook_enrollment SET state = 'pending', pending_token = ?1, updated_at = ?2 WHERE singleton = 1 AND state = 'open' AND active_token IS NULL AND expires_at >= ?2",
+                "UPDATE blog_webhook_enrollment SET state = 'pending', pending_token = $1, updated_at = $2 WHERE singleton = 1 AND state = 'open' AND active_token IS NULL AND expires_at >= $2",
             )
             .bind(token)
             .bind(now_millis())
@@ -1700,7 +1698,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             "begin" => {
                 let expires_at = now_millis().saturating_add(15 * 60 * 1_000);
                 let updated = sqlx::query(
-                    "UPDATE blog_webhook_enrollment SET state = 'open', expires_at = ?1, pending_token = NULL, updated_at = ?2 WHERE singleton = 1 AND active_token IS NULL",
+                    "UPDATE blog_webhook_enrollment SET state = 'open', expires_at = $1, pending_token = NULL, updated_at = $2 WHERE singleton = 1 AND active_token IS NULL",
                 )
                 .bind(expires_at)
                 .bind(now_millis())
@@ -1762,7 +1760,7 @@ ON CONFLICT(page_id) DO UPDATE SET
                     ));
                 }
                 let updated = sqlx::query(
-                    "UPDATE blog_webhook_enrollment SET state = 'closed', active_token = ?1, pending_token = NULL, expires_at = NULL, updated_at = ?2 WHERE singleton = 1 AND state = 'pending' AND active_token IS NULL AND pending_token = ?1 AND expires_at >= ?2",
+                    "UPDATE blog_webhook_enrollment SET state = 'closed', active_token = $1, pending_token = NULL, expires_at = NULL, updated_at = $2 WHERE singleton = 1 AND state = 'pending' AND active_token IS NULL AND pending_token = $1 AND expires_at >= $2",
                 )
                 .bind(token)
                 .bind(now_millis())
@@ -1788,7 +1786,7 @@ ON CONFLICT(page_id) DO UPDATE SET
 }
 
 async fn insert_callback_outbox_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
     revision: i64,
     changes: &[BlogChange],
     now: i64,
@@ -1809,7 +1807,7 @@ async fn insert_callback_outbox_tx(
     let changes_json = serde_json::to_string(&payload_changes)
         .map_err(|_| BlogError::internal("serialize blog change notification failed"))?;
     sqlx::query(
-        "INSERT INTO blog_outbox (id, revision, scope, changes_json, status, attempts, next_attempt_at, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 'pending', 0, ?5, ?5, ?5)",
+        "INSERT INTO blog_outbox (id, revision, scope, changes_json, status, attempts, next_attempt_at, created_at, updated_at) VALUES ($1, $2, $3, $4, 'pending', 0, $5, $5, $5)",
     )
     .bind(notification_id)
     .bind(revision.to_string())
@@ -2399,15 +2397,15 @@ fn decode_cursor(value: Option<&String>) -> BlogResult<Option<CursorPayload>> {
     Ok(Some(cursor))
 }
 
-async fn initialize_schema(pool: &SqlitePool) -> BlogResult<()> {
+async fn initialize_schema(pool: &PgPool) -> BlogResult<()> {
     let statements = [
         r#"
 CREATE TABLE IF NOT EXISTS blog_meta (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
-    revision INTEGER NOT NULL DEFAULT 0,
+    singleton BIGINT PRIMARY KEY CHECK(singleton = 1),
+    revision BIGINT NOT NULL DEFAULT 0,
     synced_at TEXT,
-    ready INTEGER NOT NULL DEFAULT 0,
-    next_poll_at INTEGER NOT NULL DEFAULT 0
+    ready BIGINT NOT NULL DEFAULT 0,
+    next_poll_at BIGINT NOT NULL DEFAULT 0
 )
         "#,
         r#"
@@ -2420,17 +2418,17 @@ CREATE TABLE IF NOT EXISTS blog_posts (
     type_json TEXT NOT NULL,
     status_json TEXT NOT NULL,
     formats_json TEXT NOT NULL,
-    full_width INTEGER NOT NULL,
-    date_millis INTEGER NOT NULL,
-    published INTEGER NOT NULL,
-    source_order INTEGER NOT NULL,
+    full_width BIGINT NOT NULL,
+    date_millis BIGINT NOT NULL,
+    published BIGINT NOT NULL,
+    source_order BIGINT NOT NULL,
     document_json TEXT,
-    document_fetched_at INTEGER,
+    document_fetched_at BIGINT,
     last_edited_time TEXT NOT NULL,
     cover_url TEXT,
     cover_type TEXT CHECK(cover_type IN ('external', 'file') OR cover_type IS NULL),
     properties_json TEXT NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at BIGINT NOT NULL
 )
         "#,
         r#"
@@ -2441,19 +2439,19 @@ CREATE TABLE IF NOT EXISTS blog_webhook_inbox (
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('queued', 'ignored', 'processed')),
     job_id TEXT,
-    received_at INTEGER NOT NULL,
-    processed_at INTEGER,
+    received_at BIGINT NOT NULL,
+    processed_at BIGINT,
     UNIQUE(subscription_id, event_id)
 )
         "#,
         r#"
 CREATE TABLE IF NOT EXISTS blog_webhook_enrollment (
-    singleton INTEGER PRIMARY KEY CHECK(singleton = 1),
+    singleton BIGINT PRIMARY KEY CHECK(singleton = 1),
     state TEXT NOT NULL CHECK(state IN ('closed', 'open', 'pending')),
-    expires_at INTEGER,
+    expires_at BIGINT,
     pending_token TEXT,
     active_token TEXT,
-    updated_at INTEGER NOT NULL
+    updated_at BIGINT NOT NULL
 )
         "#,
         r#"
@@ -2463,12 +2461,12 @@ CREATE TABLE IF NOT EXISTS blog_sync_jobs (
     page_id TEXT,
     inbox_id TEXT,
     status TEXT NOT NULL CHECK(status IN ('queued', 'running', 'retry', 'succeeded')),
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at INTEGER NOT NULL,
+    attempts BIGINT NOT NULL DEFAULT 0,
+    next_attempt_at BIGINT NOT NULL,
     last_error TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    completed_at INTEGER
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    completed_at BIGINT
 )
         "#,
         r#"
@@ -2478,12 +2476,12 @@ CREATE TABLE IF NOT EXISTS blog_outbox (
     scope TEXT NOT NULL CHECK(scope IN ('pages', 'site')),
     changes_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK(status IN ('pending', 'sending', 'retry', 'sent')),
-    attempts INTEGER NOT NULL DEFAULT 0,
-    next_attempt_at INTEGER NOT NULL,
+    attempts BIGINT NOT NULL DEFAULT 0,
+    next_attempt_at BIGINT NOT NULL,
     last_error TEXT,
-    created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL,
-    sent_at INTEGER
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    sent_at BIGINT
 )
         "#,
         "CREATE INDEX IF NOT EXISTS idx_blog_posts_visible ON blog_posts(published, date_millis, source_order)",
@@ -2498,13 +2496,13 @@ CREATE TABLE IF NOT EXISTS blog_outbox (
             .map_err(|_| BlogError::internal("initialize blog database failed"))?;
     }
     sqlx::query(
-        "INSERT OR IGNORE INTO blog_meta (singleton, revision, ready, next_poll_at) VALUES (1, 0, 0, 0)",
+        "INSERT INTO blog_meta (singleton, revision, ready, next_poll_at) VALUES (1, 0, 0, 0) ON CONFLICT DO NOTHING",
     )
     .execute(pool)
     .await
     .map_err(|_| BlogError::internal("initialize blog metadata failed"))?;
     sqlx::query(
-        "INSERT OR IGNORE INTO blog_webhook_enrollment (singleton, state, updated_at) VALUES (1, 'closed', ?1)",
+        "INSERT INTO blog_webhook_enrollment (singleton, state, updated_at) VALUES (1, 'closed', $1) ON CONFLICT DO NOTHING",
     )
     .bind(now_millis())
     .execute(pool)
@@ -2513,24 +2511,7 @@ CREATE TABLE IF NOT EXISTS blog_outbox (
     Ok(())
 }
 
-fn ensure_sqlite_parent_dir(database_url: &str) -> BlogResult<()> {
-    let Some(raw_path) = database_url.strip_prefix("sqlite://") else {
-        return Ok(());
-    };
-    let raw_path = raw_path.split('?').next().unwrap_or_default();
-    if raw_path.is_empty() || raw_path == ":memory:" {
-        return Ok(());
-    }
-    if let Some(parent) = FsPath::new(raw_path).parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|_| BlogError::internal("create blog database directory failed"))?;
-        }
-    }
-    Ok(())
-}
-
-fn stored_post_from_row(row: &sqlx::sqlite::SqliteRow) -> BlogResult<StoredPost> {
+fn stored_post_from_row(row: &sqlx::postgres::PgRow) -> BlogResult<StoredPost> {
     let tags_json: String = row
         .try_get("tags_json")
         .map_err(|_| BlogError::internal("decode blog post failed"))?;
@@ -2598,7 +2579,7 @@ fn stored_post_from_row(row: &sqlx::sqlite::SqliteRow) -> BlogResult<StoredPost>
 }
 
 async fn load_all_posts_tx(
-    tx: &mut Transaction<'_, Sqlite>,
+    tx: &mut Transaction<'_, Postgres>,
 ) -> BlogResult<HashMap<String, StoredPost>> {
     let rows = sqlx::query(POST_SELECT_SQL)
         .fetch_all(&mut **tx)
@@ -2612,7 +2593,7 @@ async fn load_all_posts_tx(
     Ok(posts)
 }
 
-async fn snapshot_meta_tx(tx: &mut Transaction<'_, Sqlite>) -> BlogResult<SnapshotMeta> {
+async fn snapshot_meta_tx(tx: &mut Transaction<'_, Postgres>) -> BlogResult<SnapshotMeta> {
     let row = sqlx::query(
         "SELECT revision, synced_at, ready, next_poll_at FROM blog_meta WHERE singleton = 1",
     )
@@ -3656,11 +3637,7 @@ mod tests {
         webhook_token: Option<&str>,
     ) -> (tempfile::TempDir, Arc<BlogService>) {
         let directory = tempfile::tempdir().expect("temporary blog directory");
-        let database_path = directory.path().join("blog.db");
-        let database_url = format!(
-            "sqlite://{}",
-            database_path.to_string_lossy().replace('\\', "/")
-        );
+        let database_url = crate::platform::server::postgres::test_database_url().await;
         let service = BlogService::from_config(BlogConfig {
             database_url,
             notion_api_base_url: format!("{}/v1", base),
@@ -4014,7 +3991,7 @@ mod tests {
             .expect("enqueue failing full sync");
         assert!(service.process_one_job().await.expect("process full job"));
 
-        let status: String = sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = ?1")
+        let status: String = sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = $1")
             .bind(&job_id)
             .fetch_one(&service.pool)
             .await
@@ -4091,7 +4068,7 @@ mod tests {
             .await
             .expect("accept foreign move event");
         let job_id = accepted.job_id.expect("full reconciliation job");
-        let kind: String = sqlx::query_scalar("SELECT kind FROM blog_sync_jobs WHERE id = ?1")
+        let kind: String = sqlx::query_scalar("SELECT kind FROM blog_sync_jobs WHERE id = $1")
             .bind(&job_id)
             .fetch_one(&service.pool)
             .await
@@ -4135,7 +4112,7 @@ mod tests {
                 .await
                 .expect("process repeated cursor job")
         );
-        let status: String = sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = ?1")
+        let status: String = sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = $1")
             .bind(&job_id)
             .fetch_one(&service.pool)
             .await
@@ -4162,14 +4139,14 @@ mod tests {
             state.repeat_query_cursor = false;
             state.repeat_block_cursor_for = None;
         }
-        sqlx::query("UPDATE blog_sync_jobs SET next_attempt_at = 0 WHERE id = ?1")
+        sqlx::query("UPDATE blog_sync_jobs SET next_attempt_at = 0 WHERE id = $1")
             .bind(&job_id)
             .execute(&service.pool)
             .await
             .expect("make cursor retry due");
         assert!(service.process_one_job().await.expect("recover cursor job"));
         let recovered: String =
-            sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = ?1")
+            sqlx::query_scalar("SELECT status FROM blog_sync_jobs WHERE id = $1")
                 .bind(&job_id)
                 .fetch_one(&service.pool)
                 .await
