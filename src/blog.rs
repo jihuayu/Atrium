@@ -50,7 +50,7 @@ const MAX_NOTION_BLOCK_CHILDREN_PAGES: usize = 1_000;
 const MAX_NOTION_BLOCK_CHILDREN: usize = 100_000;
 const MAX_NOTION_DOCUMENT_PARENTS: usize = 50_000;
 const MAX_NOTION_DOCUMENT_BLOCKS: usize = 200_000;
-const POST_SELECT_SQL: &str = "SELECT page_id, title, slug, summary, tags_json, type_json, status_json, formats_json, full_width, date_millis, published, source_order, document_json, document_fetched_at, last_edited_time, cover_url, cover_type, properties_json FROM blog_posts";
+const POST_SELECT_SQL: &str = "SELECT page_id, title, slug, summary, lang, tags_json, type_json, status_json, formats_json, full_width, date_millis, published, source_order, document_json, document_fetched_at, last_edited_time, cover_url, cover_type, properties_json FROM blog_posts";
 
 static ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -838,6 +838,7 @@ impl BlogService {
         let title = read_text_property(properties, &["title", "name"]);
         let slug = read_text_property(properties, &["slug"]);
         let summary = read_text_property(properties, &["summary", "description"]);
+        let lang = read_lang_property(properties);
         let post_type = read_select_property(properties, &["type"])
             .map(|value| vec![value])
             .unwrap_or_default();
@@ -858,6 +859,7 @@ impl BlogService {
             title,
             slug,
             summary,
+            lang,
             tags,
             post_type,
             status,
@@ -1087,14 +1089,15 @@ impl BlogService {
             sqlx::query(
                 r#"
 INSERT INTO blog_posts (
-    page_id, title, slug, summary, tags_json, type_json, status_json, formats_json,
+    page_id, title, slug, summary, lang, tags_json, type_json, status_json, formats_json,
     full_width, date_millis, published, source_order, document_json, document_fetched_at,
     last_edited_time, cover_url, cover_type, properties_json, updated_at
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
 ON CONFLICT(page_id) DO UPDATE SET
     title = excluded.title,
     slug = excluded.slug,
     summary = excluded.summary,
+    lang = excluded.lang,
     tags_json = excluded.tags_json,
     type_json = excluded.type_json,
     status_json = excluded.status_json,
@@ -1116,6 +1119,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             .bind(&candidate.post.title)
             .bind(&candidate.post.slug)
             .bind(&candidate.post.summary)
+            .bind(&candidate.post.lang)
             .bind(json_string(&candidate.post.tags))
             .bind(json_string(&candidate.post.post_type))
             .bind(json_string(&candidate.post.status))
@@ -1335,6 +1339,7 @@ ON CONFLICT(page_id) DO UPDATE SET
         &self,
         kind: PostKind,
         tag: Option<&str>,
+        lang: PostLangFilter,
     ) -> BlogResult<(SnapshotMeta, Vec<StoredPost>)> {
         // Hold one read transaction across metadata and rows. The cursor's
         // revision then always represents exactly the list it was issued for.
@@ -1352,6 +1357,7 @@ ON CONFLICT(page_id) DO UPDATE SET
             .into_values()
             .filter(|post| post.published && post.post.date <= now_millis())
             .filter(|post| kind.includes(&post.post.post_type))
+            .filter(|post| lang.includes(&post.post.lang))
             .filter(|post| {
                 tag.map(|tag| {
                     post.post
@@ -1383,17 +1389,33 @@ ON CONFLICT(page_id) DO UPDATE SET
         Ok((meta, posts))
     }
 
-    async fn post_by_slug(&self, slug: &str) -> BlogResult<(SnapshotMeta, StoredPost)> {
-        let (meta, posts) = self.visible_posts(PostKind::All, None).await?;
-        let post = posts
+    async fn post_by_slug(
+        &self,
+        slug: &str,
+        lang: PostLangFilter,
+    ) -> BlogResult<(SnapshotMeta, StoredPost)> {
+        let (meta, posts) = self.visible_posts(PostKind::All, None, lang).await?;
+        let matching: Vec<StoredPost> = posts
             .into_iter()
-            .find(|post| post.post.slug == slug)
-            .ok_or_else(|| BlogError::not_found("post_not_found", "post not found"))?;
+            .filter(|post| post.post.slug == slug)
+            .collect();
+        let post = if lang == PostLangFilter::All {
+            matching
+                .iter()
+                .find(|post| normalize_post_lang(Some(&post.post.lang)) == "zh")
+                .cloned()
+                .or_else(|| matching.into_iter().next())
+        } else {
+            matching.into_iter().next()
+        }
+        .ok_or_else(|| BlogError::not_found("post_not_found", "post not found"))?;
         Ok((meta, post))
     }
 
     async fn post_by_id(&self, page_id: &str) -> BlogResult<(SnapshotMeta, StoredPost)> {
-        let (meta, posts) = self.visible_posts(PostKind::All, None).await?;
+        let (meta, posts) = self
+            .visible_posts(PostKind::All, None, PostLangFilter::All)
+            .await?;
         let post = posts
             .into_iter()
             .find(|post| post.post.id == page_id)
@@ -1884,6 +1906,7 @@ pub struct PostData {
     pub title: String,
     pub slug: String,
     pub summary: String,
+    pub lang: String,
     pub tags: Vec<String>,
     #[serde(rename = "type")]
     pub post_type: Vec<String>,
@@ -1891,6 +1914,50 @@ pub struct PostData {
     pub formats: Vec<String>,
     pub full_width: bool,
     pub date: i64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostLangFilter {
+    Zh,
+    En,
+    All,
+}
+
+impl PostLangFilter {
+    fn parse(value: Option<&String>, default: Self) -> BlogResult<Self> {
+        let raw = match value.map(|item| item.trim()).filter(|item| !item.is_empty()) {
+            Some(raw) => raw.to_ascii_lowercase(),
+            None => return Ok(default),
+        };
+        match raw.as_str() {
+            "all" => Ok(Self::All),
+            "zh" | "zh-cn" | "zh_cn" | "zh-hans" | "zh-hant" | "chinese" | "中文" => {
+                Ok(Self::Zh)
+            }
+            "en" | "en-us" | "en_us" | "en-gb" | "en_gb" | "english" => Ok(Self::En),
+            _ => Err(BlogError::bad_request(
+                "invalid_lang",
+                "lang must be zh, en, or all",
+            )),
+        }
+    }
+
+    fn includes(self, post_lang: &str) -> bool {
+        let normalized = normalize_post_lang(Some(post_lang));
+        match self {
+            Self::Zh => normalized == "zh",
+            Self::En => normalized == "en",
+            Self::All => true,
+        }
+    }
+
+    fn as_cursor_opt(self) -> Option<String> {
+        match self {
+            Self::Zh => Some("zh".to_string()),
+            Self::En => Some("en".to_string()),
+            Self::All => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1933,6 +2000,8 @@ struct CursorPayload {
     revision: String,
     kind: String,
     tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lang: Option<String>,
     offset: usize,
 }
 
@@ -2069,18 +2138,21 @@ async fn list_posts(
     let result = async {
         let service = blog_service(&state)?;
         let kind = PostKind::parse(query.get("kind"), PostKind::Post)?;
+        let lang = PostLangFilter::parse(query.get("lang"), PostLangFilter::All)?;
         let tag = query
             .get("tag")
             .map(String::as_str)
             .filter(|value| !value.trim().is_empty());
         let limit = parse_limit(query.get("limit"), 20, 100)?;
-        let (meta, posts) = service.visible_posts(kind, tag).await?;
+        let (meta, posts) = service.visible_posts(kind, tag, lang).await?;
         let kind_name = kind_to_str(kind);
+        let cursor_lang = lang.as_cursor_opt();
         let cursor = decode_cursor(query.get("cursor"))?;
         let offset = if let Some(cursor) = cursor {
             if cursor.revision != meta.revision.to_string()
                 || cursor.kind != kind_name
                 || cursor.tag.as_deref() != tag
+                || cursor.lang != cursor_lang
             {
                 return Err(BlogError::new(
                     StatusCode::CONFLICT,
@@ -2108,6 +2180,7 @@ async fn list_posts(
                 revision: meta.revision.to_string(),
                 kind: kind_name.to_string(),
                 tag: tag.map(str::to_string),
+                lang: cursor_lang,
                 offset: end,
             })?)
         } else {
@@ -2129,8 +2202,9 @@ async fn get_post_by_slug(
             .map(String::as_str)
             .filter(|value| !value.is_empty())
             .ok_or_else(|| BlogError::bad_request("slug_required", "slug is required"))?;
+        let lang = PostLangFilter::parse(query.get("lang"), PostLangFilter::All)?;
         let service = blog_service(&state)?;
-        let (meta, post) = service.post_by_slug(slug).await?;
+        let (meta, post) = service.post_by_slug(slug, lang).await?;
         let data = serde_json::to_value(post.post)
             .map_err(|_| BlogError::internal("serialize post failed"))?;
         Ok::<_, BlogError>(read_envelope(data, &meta, None))
@@ -2176,10 +2250,14 @@ async fn get_og(State(state): State<BlogRouteState>, Path(page_id): Path<String>
     result.unwrap_or_else(error_response)
 }
 
-async fn list_tags(State(state): State<BlogRouteState>) -> Response {
+async fn list_tags(
+    State(state): State<BlogRouteState>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let result = async {
         let service = blog_service(&state)?;
-        let (meta, posts) = service.visible_posts(PostKind::Post, None).await?;
+        let lang = PostLangFilter::parse(query.get("lang"), PostLangFilter::All)?;
+        let (meta, posts) = service.visible_posts(PostKind::Post, None, lang).await?;
         let mut counts: HashMap<String, i64> = HashMap::new();
         for post in posts {
             for tag in post.post.tags {
@@ -2209,6 +2287,7 @@ async fn search_posts(
     let result = async {
         let service = blog_service(&state)?;
         let kind = PostKind::parse(query.get("kind"), PostKind::Post)?;
+        let lang = PostLangFilter::parse(query.get("lang"), PostLangFilter::All)?;
         let limit = parse_limit(query.get("limit"), 20, 50)?;
         let keyword = query
             .get("q")
@@ -2233,7 +2312,7 @@ async fn search_posts(
             .get("tag")
             .map(String::as_str)
             .filter(|value| !value.trim().is_empty());
-        let (meta, posts) = service.visible_posts(kind, tag).await?;
+        let (meta, posts) = service.visible_posts(kind, tag, lang).await?;
         let data = posts
             .into_iter()
             .filter(|post| {
@@ -2414,6 +2493,7 @@ CREATE TABLE IF NOT EXISTS blog_posts (
     title TEXT NOT NULL,
     slug TEXT NOT NULL,
     summary TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT 'zh',
     tags_json TEXT NOT NULL,
     type_json TEXT NOT NULL,
     status_json TEXT NOT NULL,
@@ -2431,6 +2511,7 @@ CREATE TABLE IF NOT EXISTS blog_posts (
     updated_at BIGINT NOT NULL
 )
         "#,
+        "ALTER TABLE blog_posts ADD COLUMN IF NOT EXISTS lang TEXT NOT NULL DEFAULT 'zh'",
         r#"
 CREATE TABLE IF NOT EXISTS blog_webhook_inbox (
     id TEXT PRIMARY KEY,
@@ -2502,6 +2583,12 @@ CREATE TABLE IF NOT EXISTS blog_outbox (
     .await
     .map_err(|_| BlogError::internal("initialize blog metadata failed"))?;
     sqlx::query(
+        r#"UPDATE blog_meta SET next_poll_at = 0 WHERE singleton = 1 AND EXISTS (SELECT 1 FROM blog_posts WHERE properties_json NOT LIKE '%"lang":%')"#,
+    )
+    .execute(pool)
+    .await
+    .map_err(|_| BlogError::internal("schedule blog language backfill failed"))?;
+    sqlx::query(
         "INSERT INTO blog_webhook_enrollment (singleton, state, updated_at) VALUES (1, 'closed', $1) ON CONFLICT DO NOTHING",
     )
     .bind(now_millis())
@@ -2538,6 +2625,9 @@ fn stored_post_from_row(row: &sqlx::postgres::PgRow) -> BlogResult<StoredPost> {
             summary: row
                 .try_get("summary")
                 .map_err(|_| BlogError::internal("decode blog post failed"))?,
+            lang: normalize_post_lang(
+                row.try_get::<String, _>("lang").ok().as_deref(),
+            ),
             tags: decode_string_list(&tags_json)?,
             post_type: decode_string_list(&type_json)?,
             status: decode_string_list(&status_json)?,
@@ -2669,6 +2759,30 @@ fn read_text_property(properties: &Map<String, Value>, names: &[&str]) -> String
             .trim()
             .to_string(),
         _ => String::new(),
+    }
+}
+
+fn read_lang_property(properties: &Map<String, Value>) -> String {
+    let names = ["lang", "language", "语言"];
+    let raw = read_select_property(properties, &names)
+        .or_else(|| {
+            let text = read_text_property(properties, &names);
+            (!text.is_empty()).then_some(text)
+        })
+        .or_else(|| read_multi_select_property(properties, &names).into_iter().next());
+    normalize_post_lang(raw.as_deref())
+}
+
+fn normalize_post_lang(raw: Option<&str>) -> String {
+    let value = raw.unwrap_or_default().trim().to_ascii_lowercase();
+    if value == "en"
+        || value.starts_with("en-")
+        || value.starts_with("en_")
+        || value == "english"
+    {
+        "en".to_string()
+    } else {
+        "zh".to_string()
     }
 }
 
@@ -3417,8 +3531,9 @@ mod tests {
     use tokio::{net::TcpListener, task::JoinHandle};
 
     use super::{
-        BlogChange, BlogConfig, BlogService, WebhookEnrollmentInput, callback_change_is_safe,
-        normalize_notion_document, router, verify_notion_signature,
+        BlogChange, BlogConfig, BlogService, PostLangFilter, WebhookEnrollmentInput,
+        callback_change_is_safe, normalize_notion_document, normalize_post_lang,
+        read_lang_property, router, verify_notion_signature,
     };
 
     #[derive(Clone)]
@@ -3734,6 +3849,7 @@ mod tests {
             .expect("list JSON");
         assert_eq!(list["data"].as_array().expect("post array").len(), 1);
         assert_eq!(list["data"][0]["id"], "page-one");
+        assert_eq!(list["data"][0]["lang"], "zh");
         assert_eq!(list["data"][0]["fullWidth"], true);
         assert!(list["meta"]["revision"].as_str().is_some());
 
@@ -4277,5 +4393,49 @@ mod tests {
             document["blocksById"]["unsupported"]["unsupported"]["originalType"],
             "unsupported"
         );
+    }
+
+    #[test]
+    fn lang_property_and_filter_normalize_zh_and_en() {
+        assert_eq!(normalize_post_lang(None), "zh");
+        assert_eq!(normalize_post_lang(Some("")), "zh");
+        assert_eq!(normalize_post_lang(Some("zh-CN")), "zh");
+        assert_eq!(normalize_post_lang(Some("en")), "en");
+        assert_eq!(normalize_post_lang(Some("EN-US")), "en");
+        assert_eq!(normalize_post_lang(Some("English")), "en");
+
+        let zh_props = json!({
+            "lang": {"type": "select", "select": {"name": "zh"}}
+        });
+        let en_props = json!({
+            "lang": {"type": "select", "select": {"name": "en"}}
+        });
+        let empty_props = json!({});
+        assert_eq!(
+            read_lang_property(zh_props.as_object().expect("zh object")),
+            "zh"
+        );
+        assert_eq!(
+            read_lang_property(en_props.as_object().expect("en object")),
+            "en"
+        );
+        assert_eq!(
+            read_lang_property(empty_props.as_object().expect("empty object")),
+            "zh"
+        );
+
+        assert_eq!(
+            PostLangFilter::parse(None, PostLangFilter::All).expect("default all"),
+            PostLangFilter::All
+        );
+        assert_eq!(
+            PostLangFilter::parse(Some(&"zh".to_string()), PostLangFilter::All).expect("zh"),
+            PostLangFilter::Zh
+        );
+        assert_eq!(
+            PostLangFilter::parse(Some(&"en".to_string()), PostLangFilter::All).expect("en"),
+            PostLangFilter::En
+        );
+        assert!(PostLangFilter::parse(Some(&"fr".to_string()), PostLangFilter::All).is_err());
     }
 }
